@@ -55,6 +55,24 @@ fn module_name(root: &Path, f: &Path) -> String {
     parts.join("_")
 }
 
+/// Table des noms qualifiés commune à tous les jeux de règles : un même code désigne le même nom
+/// partout, ce qui permet de partager les fonctions de règle entre modules.
+fn name_code_fn() -> String {
+    let names = xpath::take_names();
+    assert!(names.len() < u16::MAX as usize, "trop de noms qualifiés pour des codes u16");
+    let mut out = format!("/// Code entier de chaque nom qualifié utilisé par les règles ({} noms, table commune).\nfn name_code(ns: &str, local: &str) -> u16 {{\n    match local {{\n", names.len());
+    let mut by_local: std::collections::BTreeMap<&str, Vec<(usize, &str)>> = Default::default();
+    for (i, (ns, l)) in names.iter().enumerate() {
+        by_local.entry(l.as_str()).or_default().push((i + 1, ns.as_str()));
+    }
+    for (l, v) in &by_local {
+        let arms: Vec<String> = v.iter().map(|(code, ns)| format!("{ns:?} => {code}")).collect();
+        out.push_str(&format!("        {l:?} => match ns {{ {}, _ => 0 }},\n", arms.join(", ")));
+    }
+    out.push_str("        _ => 0,\n    }\n}\n\n");
+    out
+}
+
 fn main() {
     let root = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("schematron");
     println!("cargo:rerun-if-changed=schematron");
@@ -92,6 +110,7 @@ fn main() {
         "/// Métadonnées de chaque jeu de règles compilé (syntaxe, variante, profil) : voir `catalog`.\n\
          pub static CATALOG: &[crate::catalog::Info] = &[\n",
     );
+    let mut shared = emit::Shared::default();
     let mut manual_total = 0;
 
     for f in &files {
@@ -112,7 +131,7 @@ fn main() {
             skip_unsupported: flag("SCH_SKIP_UNSUPPORTED"),
             base_dir: f.parent().unwrap().to_path_buf(),
         };
-        let c = emit::compile(&module, &schema, &opts);
+        let c = emit::compile(&module, &schema, &opts, &mut shared);
         println!(
             "cargo:warning=[{module}] {}/{} assertions en Rust natif, {} fonction(s) à écrire à la main, {} ignorée(s)",
             c.compiled,
@@ -155,8 +174,18 @@ fn main() {
     }
     registry.push_str("];\n");
     catalog.push_str("];\n");
+    out.push_str(&shared.code());
+    out.push_str(&name_code_fn());
     out.push_str(&registry);
     out.push_str(&catalog);
+    if !quiet {
+        println!(
+            "cargo:warning=[shared] {} fonctions partagées entre modules pour {} demandées ({} partageables)",
+            shared.distinct(),
+            shared.requested,
+            shared.shared_requested
+        );
+    }
     fs::write(out_dir.join("generated_rules.rs"), out).unwrap();
 
     if strict && manual_total > 0 {

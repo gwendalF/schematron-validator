@@ -23,6 +23,91 @@ pub struct Compiled {
     pub skipped: usize,
 }
 
+/// Fonctions de règle et de matcher identiques entre modules : générées une seule fois dans
+/// `generated::shared`. Une fonction n'est partageable que si son corps ne dépend d'aucun élément
+/// propre à son module (champs de `Globals` autres que `root`/`index`, chemins hissés, regex,
+/// documents externes, fonctions `xsl:function`, hooks) ; les codes de noms sont globaux
+/// (une seule table pour tout le build), donc un même corps veut dire la même chose partout.
+#[derive(Default)]
+pub struct Shared {
+    /// (chemin relatif de la fonction dans `shared`, texte complet de la fonction)
+    fns: Vec<String>,
+    by_body: std::collections::HashMap<String, String>,
+    /// occurrences enregistrées (partagées ou non) : pour le rapport
+    pub requested: usize,
+    pub shared_requested: usize,
+}
+
+const SHARED_CHUNK: usize = 24;
+
+impl Shared {
+    fn shareable(body: &str) -> bool {
+        static FORBIDDEN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+        let re = FORBIDDEN.get_or_init(|| {
+            regex::Regex::new(r"\b(?:hoist_|ext_doc_|fn_|RE_)|ext_hooks|\bg\.(?:[^ir]|i[^n]|r[^o]|index\w|root\w)|\b[A-Z][A-Z0-9_]{2,}\b").unwrap()
+        });
+        // on ignore commentaires et littéraux de chaîne (le XPath d'origine y est recopié)
+        let mut code = String::with_capacity(body.len());
+        for line in body.lines().filter(|l| !l.trim_start().starts_with("//")) {
+            let mut in_str = false;
+            let mut chars = line.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '\\' if in_str => {
+                        chars.next();
+                    }
+                    '"' => in_str = !in_str,
+                    _ if !in_str => code.push(c),
+                    _ => {}
+                }
+            }
+            code.push('\n');
+        }
+        !re.is_match(&code)
+    }
+
+    /// Enregistre une fonction `kind` (`m` : matcher de contexte, `r` : règle). Renvoie le chemin
+    /// d'appel depuis un module (`super::shared::c0::s12`), ou `None` si elle reste dans le module.
+    fn register(&mut self, kind: char, doc: &str, body: &str) -> Option<String> {
+        self.requested += 1;
+        if !Self::shareable(body) {
+            return None;
+        }
+        self.shared_requested += 1;
+        let key = format!("{kind}{body}");
+        if let Some(p) = self.by_body.get(&key) {
+            return Some(p.clone());
+        }
+        let n = self.fns.len();
+        let name = format!("s{n}");
+        let text = if kind == 'm' {
+            format!("/// contexte : {doc}\n#[inline]\npub fn {name}<'a, 'i: 'a>(node: Node<'a, 'i>, g: &rt::Base<'a, 'i>) -> bool {{\n{body}}}\n")
+        } else {
+            format!("#[inline(never)]\npub fn {name}<'a, 'i: 'a>(c0: Node<'a, 'i>, g: &rt::Base<'a, 'i>, out: &mut Vec<ValidationError>) {{\n{body}}}\n")
+        };
+        self.fns.push(text);
+        let path = format!("super::shared::c{}::{name}", n / SHARED_CHUNK);
+        self.by_body.insert(key, path.clone());
+        Some(path)
+    }
+
+    pub fn distinct(&self) -> usize {
+        self.fns.len()
+    }
+
+    /// Le module `shared` (à placer une fois dans le fichier généré).
+    pub fn code(&self) -> String {
+        let mut out = String::from(
+            "#[allow(unused, non_snake_case, clippy::all)]\npub mod shared {\nuse std::borrow::Cow;\nuse roxmltree::Node;\nuse rust_decimal::Decimal;\nuse crate::runtime as rt;\nuse crate::runtime::ValidationError;\n\n",
+        );
+        for (k, chunk) in self.fns.chunks(SHARED_CHUNK).enumerate() {
+            let _ = writeln!(out, "pub mod c{k} {{\nuse super::*;\n{}}}\n", chunk.join("\n"));
+        }
+        out.push_str("}\n\n");
+        out
+    }
+}
+
 pub struct Options {
     /// Ignorer (avec rapport) les assertions non traduisibles au lieu de générer des hooks.
     pub skip_unsupported: bool,
@@ -207,7 +292,7 @@ fn rust_ident(s: &str) -> String {
     s.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect()
 }
 
-pub fn compile(module: &str, schema: &Schema, opts: &Options) -> Compiled {
+pub fn compile(module: &str, schema: &Schema, opts: &Options, shared: &mut Shared) -> Compiled {
     let mut ns = Namespaces::default();
     let pairs: Vec<(&str, &str)> = schema.namespaces.iter().map(|(p, u)| (p.as_str(), u.as_str())).collect();
     ns.add(&pairs);
@@ -463,6 +548,8 @@ pub fn compile(module: &str, schema: &Schema, opts: &Options) -> Compiled {
     // pattern -> liste ordonnée de (clés locales, index de règle)
     let mut dispatch: Vec<Vec<(Vec<Option<u16>>, usize)>> = vec![];
     let mut rule_idx = 0usize;
+    // ri -> (appel du matcher, appel de la règle) quand elles sont partagées
+    let mut shared_calls: std::collections::HashMap<usize, (Option<String>, Option<String>)> = Default::default();
 
     for (pi, p) in schema.patterns.iter().enumerate() {
         let mut entries = vec![];
@@ -573,15 +660,24 @@ pub fn compile(module: &str, schema: &Schema, opts: &Options) -> Compiled {
                 chunks.resize(chunk + 1, String::new());
             }
             let fns = &mut chunks[chunk];
-            let _ = writeln!(
-                fns,
-                "/// contexte : {}\n#[inline]\npub(super) fn m{ri}<'a, 'i: 'a>(node: Node<'a, 'i>, g: &Globals<'a, 'i>) -> bool {{\n    let ix = g.index; let nc = &ix.codes[..];\n    {mcode}\n}}\n",
-                rule.context.replace('\n', " ")
-            );
-            let _ = writeln!(
-                fns,
-                "#[inline(never)]\npub(super) fn r{ri}<'a, 'i: 'a>(c0: Node<'a, 'i>, g: &Globals<'a, 'i>, out: &mut Vec<ValidationError>) {{\n    let ix = g.index; let nc = &ix.codes[..];\n{body}}}\n"
-            );
+            let ctx_doc = rule.context.replace('\n', " ");
+            let m_body = format!("    let ix = g.index; let nc = &ix.codes[..];\n    {mcode}\n");
+            let r_body = format!("    let ix = g.index; let nc = &ix.codes[..];\n{body}");
+            let m_shared = shared.register('m', &ctx_doc, &m_body);
+            let r_shared = shared.register('r', "", &r_body);
+            if m_shared.is_none() {
+                let _ = writeln!(
+                    fns,
+                    "/// contexte : {ctx_doc}\n#[inline]\npub(super) fn m{ri}<'a, 'i: 'a>(node: Node<'a, 'i>, g: &Globals<'a, 'i>) -> bool {{\n{m_body}}}\n"
+                );
+            }
+            if r_shared.is_none() {
+                let _ = writeln!(
+                    fns,
+                    "#[inline(never)]\npub(super) fn r{ri}<'a, 'i: 'a>(c0: Node<'a, 'i>, g: &Globals<'a, 'i>, out: &mut Vec<ValidationError>) {{\n{r_body}}}\n"
+                );
+            }
+            shared_calls.insert(ri, (m_shared, r_shared));
             entries.push((keys, ri));
         }
         dispatch.push(entries);
@@ -635,7 +731,10 @@ pub fn compile(module: &str, schema: &Schema, opts: &Options) -> Compiled {
                 .iter()
                 .map(|ri| {
                     let k = (ri - 1) / CHUNK;
-                    format!("if c{k}::m{ri}(n, g) {{ c{k}::r{ri}(n, g, out) }}")
+                    let (m, r) = &shared_calls[ri];
+                    let m = m.as_ref().map_or(format!("c{k}::m{ri}(n, g)"), |p| format!("{p}(n, &g.base)"));
+                    let r = r.as_ref().map_or(format!("c{k}::r{ri}(n, g, out)"), |p| format!("{p}(n, &g.base, out)"));
+                    format!("if {m} {{ {r} }}")
                 })
                 .collect::<Vec<_>>()
                 .join(" else ")
@@ -679,11 +778,11 @@ pub fn compile(module: &str, schema: &Schema, opts: &Options) -> Compiled {
     let _ = writeln!(out, "];\n");
     let _ = writeln!(
         out,
-        "pub struct Globals<'a, 'i: 'a> {{\n    pub root: Node<'a, 'i>,\n    pub index: &'a rt::DocIndex,\n{g_fields}{h_fields}    _p: std::marker::PhantomData<&'a ()>,\n}}\n"
+        "pub struct Globals<'a, 'i: 'a> {{\n    pub root: Node<'a, 'i>,\n    pub index: &'a rt::DocIndex,\n    /// vue minimale du document, passée aux fonctions partagées entre modules\n    pub base: rt::Base<'a, 'i>,\n{g_fields}{h_fields}    _p: std::marker::PhantomData<&'a ()>,\n}}\n"
     );
     let _ = writeln!(
         out,
-        "fn globals<'a, 'i: 'a>(c0: Node<'a, 'i>, ix: &'a rt::DocIndex) -> Globals<'a, 'i> {{\n    let nc = &ix.codes[..];\n{g_body}    Globals {{\n        root: c0,\n        index: ix,\n{g_init}{h_init}        _p: std::marker::PhantomData,\n    }}\n}}\n"
+        "fn globals<'a, 'i: 'a>(c0: Node<'a, 'i>, ix: &'a rt::DocIndex) -> Globals<'a, 'i> {{\n    let nc = &ix.codes[..];\n{g_body}    Globals {{\n        root: c0,\n        index: ix,\n        base: rt::Base {{ root: c0, index: ix }},\n{g_init}{h_init}        _p: std::marker::PhantomData,\n    }}\n}}\n"
     );
     out.push_str(&fns_xsl);
     out.push_str(&fns);
@@ -695,22 +794,11 @@ pub fn compile(module: &str, schema: &Schema, opts: &Options) -> Compiled {
         out,
         "#[inline]\nfn dispatch<'a, 'i: 'a>(n: Node<'a, 'i>, g: &Globals<'a, 'i>, out: &mut Vec<ValidationError>) {{\n    let code = g.index.codes[n.id().get() as usize];\n{disp}}}\n"
     );
-    let names = xpath::take_names();
-    let _ = writeln!(out, "/// Code entier de chaque nom qualifié utilisé par les règles ({} noms).\nfn name_code(ns: &str, local: &str) -> u16 {{\n    match local {{", names.len());
-    let mut by_local: BTreeMap<&str, Vec<(usize, &str)>> = BTreeMap::new();
-    for (i, (ns, l)) in names.iter().enumerate() {
-        by_local.entry(l.as_str()).or_default().push((i + 1, ns.as_str()));
-    }
-    for (l, v) in &by_local {
-        let arms: Vec<String> = v.iter().map(|(code, ns)| format!("{ns:?} => {code}")).collect();
-        let _ = writeln!(out, "        {l:?} => match ns {{ {}, _ => 0 }},", arms.join(", "));
-    }
-    let _ = writeln!(out, "        _ => 0,\n    }}\n}}\n");
     out.push_str(
         "/// Valide un document en une seule passe sur `descendants()`.\n\
 pub fn validate(doc: &roxmltree::Document) -> Vec<ValidationError> {\n\
     let root = doc.root();\n\
-    let index = rt::DocIndex::new(doc, name_code);\n\
+    let index = rt::DocIndex::new(doc, super::name_code);\n\
     let g = globals(root, &index);\n\
     let mut out = Vec::new();\n\
     for n in root.descendants() {\n\

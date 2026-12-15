@@ -495,6 +495,14 @@ impl Gen {
             Ty::Nodes => {
                 let p = self.fresh("n");
                 let step = self.step_from(&p, ax, env, fo)?;
+                // Le cas courant (étape « enfant nommé ») passe par un adaptateur nommé du runtime plutôt
+                // que par une fermeture : son type ne dépend que de celui de la source, donc il est
+                // partagé entre tous les chemins de même forme au lieu d'être instancié à chaque fois.
+                let prefix = format!("rt::children_coded({p}, ix, ");
+                if step.ty == Ty::Nodes && step.code.starts_with(&prefix) && step.code.ends_with(')') && !step.code[prefix.len()..].contains(&p) {
+                    let code = &step.code[prefix.len()..step.code.len() - 1];
+                    return Ok(cf(Ty::Nodes, format!("rt::children_of({}, ix, {code})", src.code), fo));
+                }
                 Ok(cf(step.ty, format!("({}).flat_map(move |{p}| {})", src.code, step.code), fo))
             }
             Ty::Empty => Ok(c(Ty::Nodes, "std::iter::empty::<Node<'a, 'i>>()")),

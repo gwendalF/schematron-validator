@@ -125,6 +125,13 @@ pub struct DocIndex {
     end: Vec<u32>,
 }
 
+/// Ce que les fonctions de règle partagées entre jeux de règles ont besoin de connaître du document.
+#[derive(Clone, Copy)]
+pub struct Base<'a, 'i: 'a> {
+    pub root: Node<'a, 'i>,
+    pub index: &'a DocIndex,
+}
+
 impl DocIndex {
     pub fn new(doc: &roxmltree::Document, f: fn(&str, &str) -> u16) -> Self {
         let n = doc.root().descendants().count();
@@ -266,6 +273,36 @@ pub fn children_coded<'a, 'i: 'a>(
         next_same: &ix.next_same,
         cur: ix.first.get(&key).map_or(0, |v| v.0),
     }
+}
+
+/// `src/child::nom` pour chaque nœud de `src` : équivalent de
+/// `src.flat_map(|n| children_coded(n, ix, code))`, mais avec un type nommé au lieu d'une fermeture.
+#[derive(Clone)]
+pub struct ChildrenOf<'a, 'i: 'a, I> {
+    src: I,
+    ix: &'a DocIndex,
+    code: u16,
+    cur: Option<SameName<'a, 'i>>,
+}
+
+impl<'a, 'i: 'a, I: Iterator<Item = Node<'a, 'i>>> Iterator for ChildrenOf<'a, 'i, I> {
+    type Item = Node<'a, 'i>;
+    #[inline]
+    fn next(&mut self) -> Option<Node<'a, 'i>> {
+        loop {
+            if let Some(c) = &mut self.cur {
+                if let Some(n) = c.next() {
+                    return Some(n);
+                }
+            }
+            self.cur = Some(children_coded(self.src.next()?, self.ix, self.code));
+        }
+    }
+}
+
+#[inline(always)]
+pub fn children_of<'a, 'i: 'a, I: Iterator<Item = Node<'a, 'i>>>(src: I, ix: &'a DocIndex, code: u16) -> ChildrenOf<'a, 'i, I> {
+    ChildrenOf { src, ix, code, cur: None }
 }
 
 #[inline(always)]

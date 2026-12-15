@@ -156,6 +156,15 @@ schematron/france/    Schematron France_RFE (FNFE-MPE) + listes de codes
   `dispatch`, qui fait un `match` sur le code entier du nom de l'élément. Pour chaque
   pattern, seules les règles dont le contexte se termine par ce nom sont testées,
   dans l'ordre, et la première qui correspond s'exécute (sémantique Schematron).
+- **Code partagé entre jeux de règles** : une fonction de règle ou de matcher identique dans
+  plusieurs `.sch` (le socle EN16931 est repris par tous les profils Factur-X, UBL et CII) n'est
+  générée qu'une fois, dans `generated::shared`. Pour que ce soit correct, la table des noms XML
+  (`name_code`) est commune à tous les jeux de règles. Une fonction qui dépend d'un élément propre à
+  son module (chemin hissé, regex, `document()`, `xsl:function`, hook) reste dans le module.
+- **Étapes de chemin sans fermeture** : l'étape « enfant nommé » passe par un adaptateur nommé du
+  runtime (`rt::children_of`) au lieu d'une fermeture `flat_map`. Une fermeture a un type unique par
+  endroit où elle est écrite, que rustc doit analyser et instancier à chaque fois ; un type nommé est
+  partagé. Compilation de toute la France (debug) : 7 min 22 s -> 3 min 00 s, mêmes résultats.
 - **Types statiques** : chaque sous-expression a un type (`Node`, `Nodes` itérateur,
   `Attrs`, `Str` = `Cow<'a, str>`, `Num` = `Option<Decimal>`, `Bool`, séquences).
   Les conversions ne sont émises que si nécessaire. Aucune chaîne n'est copiée depuis
