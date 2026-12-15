@@ -1,0 +1,13 @@
+// Fonctions à implémenter à la main pour le paquet hookdemo.
+// Copiez ce fichier en ext.go (même dossier) et remplacez les corps.
+
+package hookdemo
+
+import rt "schvalid/schrt"
+
+var _ = rt.Node(0)
+
+// xsl:function custom:is-valid-vat-rate — sequence: $rate = $validRates
+func ext_custom_is_valid_vat_rate(d *rt.Doc, rate string) bool {
+	panic("TODO")
+}

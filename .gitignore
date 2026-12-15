@@ -1,0 +1,4 @@
+/target
+/sch2go/target
+/bench-go/schbench
+*.class

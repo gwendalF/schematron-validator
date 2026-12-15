@@ -1,0 +1,33 @@
+[package]
+name = "schematron-codegen"
+version = "0.1.0"
+edition = "2024"
+description = "Schematron (Peppol BIS 3 / EN16931) compilé en Rust natif au build, sans Java ni Saxon"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+roxmltree = "0.21"      # parseur XML zero-copy
+rust_decimal = "1.36"   # arithmétique xs:decimal exacte
+regex = "1.11"          # fn:matches / replace / tokenize (compilées une fois via OnceLock)
+
+[build-dependencies]
+roxmltree = "0.21"      # lecture des .sch
+xee-xpath-ast = "0.1.4" # parseur XPath 3.1 -> AST
+xot = "0.31"            # trait NameStrInfo (local_name()/namespace() des noms xee)
+regex = "1.11"          # validation des motifs regex dès la compilation
+rust_decimal = "1.36"   # littéraux décimaux/doubles de l'AST
+
+[dev-dependencies]
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
+
+[[bench]]
+name = "validate"
+harness = false
+
+[profile.release]
+# Le code généré est volumineux (≈1300 règles) : plus d'unités de compilation
+# = build release mieux parallélisé.
+codegen-units = 64
+
+[profile.bench]
+codegen-units = 64

@@ -1,0 +1,14 @@
+[package]
+name = "sch2go"
+version = "0.1.0"
+edition = "2024"
+description = "Génère un validateur Go natif à partir d'un fichier Schematron"
+
+[dependencies]
+roxmltree = "0.21"
+xee-xpath-ast = "0.1.4"
+xot = "0.31"
+regex = "1.11"
+rust_decimal = "1.36"
+
+[workspace]
