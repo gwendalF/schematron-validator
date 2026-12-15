@@ -1,6 +1,8 @@
 // schvalgo : CLI Go autour des validateurs générés (même format JSON que schval en Rust).
 //
 //	schvalgo validate <ruleset[+ruleset]> fichier.xml...
+//	schvalgo profiles
+//	schvalgo check -profiles p1,p2 [-level strict|lenient] [-syntax ubl|cii|cdar|flux10] fichier.xml...
 //	schvalgo bench <ruleset[+ruleset]> <itérations> fichier.xml...
 package main
 
@@ -30,6 +32,16 @@ type jsonRes struct {
 }
 
 func main() {
+	if len(os.Args) >= 2 && os.Args[1] == "profiles" {
+		for _, p := range rules.Profiles() {
+			fmt.Println(p)
+		}
+		return
+	}
+	if len(os.Args) >= 2 && os.Args[1] == "check" {
+		check(os.Args[2:])
+		return
+	}
 	if len(os.Args) < 3 {
 		fmt.Fprintln(os.Stderr, "usage: schvalgo validate <ruleset> fichiers... | bench <ruleset> <itérations> fichiers...")
 		os.Exit(2)

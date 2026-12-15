@@ -4,6 +4,10 @@
 //!   schval list
 //!   schval validate <ruleset> <fichier.xml>...     # une ligne JSON par fichier
 //!   schval serve <ruleset> [addr]                   # POST / avec le XML en corps
+//!   schval profiles                                 # profils, syntaxes et variantes disponibles
+//!   schval check --profiles p1,p2 [--level strict|lenient] [--syntax ubl|cii|cdar|flux10] <fichier.xml>...
+//!                                                   # sélection à l'exécution : seuls les jeux de la
+//!                                                   # syntaxe du document (déduite de la racine) tournent
 //!   schval bench <ruleset> <iterations> <fichier.xml>...  # µs/doc (parse + validation), processus chaud
 //!
 //! `<ruleset>` peut combiner plusieurs jeux avec `+` (ex. `en16931_ubl+peppol_en16931_ubl`,
@@ -15,6 +19,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 
+use schematron_codegen::catalog::{self, Level, Selection, Syntax};
 use schematron_codegen::{generated::RULESETS, ValidationError};
 
 type Validator = fn(&roxmltree::Document) -> Vec<ValidationError>;
@@ -134,6 +139,45 @@ fn handle(mut stream: TcpStream, f: &[Validator]) -> std::io::Result<()> {
     }
 }
 
+fn check(args: &[String]) -> ! {
+    let die = |m: String| -> ! {
+        eprintln!("{m}");
+        std::process::exit(2)
+    };
+    let (mut profiles, mut level, mut syntax, mut files) = (None, Level::Strict, None, vec![]);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let mut val = |flag: &str| it.next().cloned().unwrap_or_else(|| die(format!("{flag} attend une valeur")));
+        match a.as_str() {
+            "--profiles" => profiles = Some(val("--profiles")),
+            "--level" => {
+                let v = val("--level");
+                level = Level::parse(&v).unwrap_or_else(|| die(format!("niveau inconnu : {v} (strict|lenient)")));
+            }
+            "--syntax" => {
+                let v = val("--syntax");
+                syntax = Some(Syntax::parse(&v).unwrap_or_else(|| die(format!("syntaxe inconnue : {v} (ubl|cii|cdar|flux10)"))));
+            }
+            f if f.starts_with("--") => die(format!("option inconnue : {f}")),
+            f => files.push(f.to_string()),
+        }
+    }
+    let profiles = profiles.unwrap_or_else(|| die("usage : schval check --profiles p1,p2 [--level strict|lenient] [--syntax s] fichier.xml...".into()));
+    let mut sel = Selection::new(profiles.split(',')).unwrap_or_else(|e| die(e)).level(level);
+    if let Some(s) = syntax {
+        sel = sel.syntax(s);
+    }
+    let mut any_invalid = false;
+    let out = std::io::stdout();
+    let mut out = out.lock();
+    for path in &files {
+        let res = std::fs::read_to_string(path).map_err(|e| e.to_string()).and_then(|xml| sel.validate_str(&xml));
+        any_invalid |= !matches!(&res, Ok(errs) if errs.iter().all(|e| !e.is_fatal()));
+        writeln!(out, "{}", to_json(Some(path), &res)).unwrap();
+    }
+    std::process::exit(if any_invalid { 1 } else { 0 })
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.first().map(String::as_str) {
@@ -142,6 +186,16 @@ fn main() {
                 println!("{name}\t{compiled}/{total} assertions natives");
             }
         }
+        Some("profiles") => {
+            for p in catalog::profiles() {
+                let mods: Vec<_> = catalog::catalog().iter().filter(|i| i.profile == p).collect();
+                let mut syn: Vec<_> = mods.iter().map(|i| i.syntax.name()).collect();
+                syn.dedup();
+                let lenient = mods.iter().any(|i| i.variant == catalog::Variant::Lenient);
+                println!("{p}\t{}\t{} jeu(x){}", syn.join("+"), mods.iter().filter(|i| i.variant != catalog::Variant::Lenient).count(), if lenient { ", variante lenient" } else { "" });
+            }
+        }
+        Some("check") => check(&args[1..]),
         Some("validate") if args.len() >= 3 => {
             let f = &resolve(&args[1]);
             let mut any_invalid = false;
@@ -183,7 +237,7 @@ fn main() {
             }
         }
         _ => {
-            eprintln!("usage:\n  schval list\n  schval validate <ruleset> <fichier.xml>...\n  schval serve <ruleset> [addr]\n  schval bench <ruleset> <iterations> <fichier.xml>...");
+            eprintln!("usage:\n  schval list\n  schval profiles\n  schval check --profiles p1,p2 [--level strict|lenient] [--syntax ubl|cii|cdar|flux10] <fichier.xml>...\n  schval validate <ruleset> <fichier.xml>...\n  schval serve <ruleset> [addr]\n  schval bench <ruleset> <iterations> <fichier.xml>...");
             std::process::exit(2);
         }
     }

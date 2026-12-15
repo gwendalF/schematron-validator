@@ -9,6 +9,8 @@
 //!   -hook custom:foo    implémenter à la main une xsl:function même si elle est traduisible
 //!   -strict             code de sortie 1 s'il reste du travail manuel (hooks ou règles ignorées)
 //!   -q                  n'afficher que le résumé
+//!   -meta <racine>      n'écrit pas de Go : affiche « syntaxe variante profil » du .sch
+//!                       (chemin relatif à <racine>, le dossier schematron/), pour le catalogue
 //!
 //! Ce qui n'est pas traduisible n'est jamais ignoré en silence : par défaut, le code
 //! généré appelle une fonction `ext_*` / `extRule_*` que vous écrivez dans le même
@@ -18,6 +20,8 @@
 //! Utilisable depuis `go generate` :
 //!   //go:generate sch2go -pkg en16931ubl -rt schvalid/schrt -o rules.go ../../../schematron/en16931_ubl.sch
 
+#[path = "../../build/catalog.rs"]
+mod catalog;
 #[path = "../../build/schematron.rs"]
 mod schematron;
 
@@ -31,8 +35,10 @@ fn main() {
     let (mut pkg, mut rt, mut out, mut input, mut quiet) = (None, "schvalid/schrt".to_string(), None, None, false);
     let mut opts = goemit::Options::default();
     let mut strict = false;
+    let mut meta_root: Option<PathBuf> = None;
     while let Some(a) = args.next() {
         match a.as_str() {
+            "-meta" => meta_root = args.next().map(PathBuf::from),
             "-skip-unsupported" => opts.skip_unsupported = true,
             "-hook" => opts.force_hooks.push(args.next().expect("-hook <prefixe:nom>")),
             "-strict" => strict = true,
@@ -58,6 +64,11 @@ fn main() {
         eprintln!("{}: {e}", input.display());
         std::process::exit(1)
     });
+    if let Some(root) = meta_root {
+        let m = catalog::classify(&root, &input, &schema);
+        println!("{} {} {}", m.syntax, m.variant, m.profile);
+        return;
+    }
     let base = input.parent().map(PathBuf::from).unwrap_or_default();
     let o = goemit::compile(&pkg, &schema, base, &rt, &opts);
     let manual = o.hooks.len();

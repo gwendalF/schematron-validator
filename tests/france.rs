@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use schematron_codegen::catalog::{self, Level, Selection, Syntax, Variant};
 use schematron_codegen::generated::RULESETS;
 
 /// Nom de paquet Go (référence) -> nom de module Rust.
@@ -45,6 +46,102 @@ fn france_rfe_against_saxon() {
     assert!(n > 0, "aucune comparaison : correspondance des noms de modules cassée ?");
     eprintln!("{n} comparaisons avec Saxon, {} différences ({missing} modules non compilés)", fails.len());
     assert!(fails.is_empty(), "{:#?}", fails);
+}
+
+fn pkg_of(module: &str) -> String {
+    module.trim_start_matches("france_").replace('_', "").replace("schematron", "")
+}
+
+/// Pour chaque profil France et chaque niveau, `Selection` rend exactement l'union des
+/// résultats de Saxon sur les jeux de règles du profil (variantes `_WARNING` comprises),
+/// et ne laisse passer aucun jeu d'une autre syntaxe.
+#[test]
+fn selection_matches_saxon_per_profile_and_level() {
+    let infos: Vec<_> = catalog::catalog().iter().filter(|i| i.profile.starts_with("fr/")).collect();
+    if infos.is_empty() {
+        eprintln!("modules France non compilés : relancer avec SCH_DIRS=france");
+        return;
+    }
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/france");
+    let refs = parse_refs(&std::fs::read_to_string(dir.join("saxon_refs.json")).unwrap());
+    let mut profiles: Vec<&str> = infos.iter().map(|i| i.profile).collect();
+    profiles.sort();
+    profiles.dedup();
+    let (mut n, mut fails) = (0, vec![]);
+    for profile in profiles {
+        for level in [Level::Strict, Level::Lenient] {
+            let mods: Vec<_> = infos.iter().filter(|i| i.profile == profile && i.variant.applies(level)).collect();
+            if mods.iter().any(|m| !refs.contains_key(&pkg_of(m.name))) {
+                continue; // pas de référence Saxon pour ce profil (ex. Flux10)
+            }
+            let sel = Selection::new([profile]).unwrap().level(level);
+            let files: Vec<&String> = refs[&pkg_of(mods[0].name)].keys().collect();
+            for file in files {
+                let mut want: Vec<String> = mods.iter().flat_map(|m| refs[&pkg_of(m.name)][file].clone()).collect();
+                want.sort();
+                let xml = std::fs::read_to_string(dir.join(file)).unwrap();
+                let xml = xml.trim_start_matches('\u{feff}');
+                let got = sel.validate_str(xml).unwrap();
+                let mut got: Vec<String> = got.iter().map(|e| e.id.to_string()).collect();
+                got.sort();
+                if got != want {
+                    fails.push(format!("{profile} {level:?} {file}: selection {got:?} saxon {want:?}"));
+                }
+                n += 1;
+            }
+        }
+    }
+    eprintln!("{n} comparaisons profil x niveau, {} différences", fails.len());
+    assert!(n > 0 && fails.is_empty(), "{:#?}", fails);
+}
+
+/// Sur les mêmes règles, `Lenient` ne peut que baisser la sévérité : mêmes identifiants,
+/// jamais plus de `fatal` que `Strict`.
+#[test]
+fn lenient_only_softens_severity() {
+    let infos: Vec<_> = catalog::catalog().iter().filter(|i| i.variant == Variant::Lenient).collect();
+    if infos.is_empty() {
+        return;
+    }
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/france");
+    let refs = parse_refs(&std::fs::read_to_string(dir.join("saxon_refs.json")).unwrap());
+    for l in infos {
+        let file = refs[&pkg_of(l.name)].keys().next().unwrap().clone();
+        let xml = std::fs::read_to_string(dir.join(&file)).unwrap();
+        let xml = xml.trim_start_matches('\u{feff}');
+        let run = |lv| Selection::new([l.profile]).unwrap().level(lv).validate_str(xml).unwrap();
+        let (s, w) = (run(Level::Strict), run(Level::Lenient));
+        let ids = |v: &[schematron_codegen::ValidationError]| {
+            let mut x: Vec<_> = v.iter().map(|e| e.id).collect();
+            x.sort();
+            x
+        };
+        // le jeu de base du profil (EN16931…) est identique aux deux niveaux ; seules les sévérités BR-FR changent
+        assert_eq!(ids(&s), ids(&w), "{} {file}", l.profile);
+        assert!(w.iter().filter(|e| e.is_fatal()).count() <= s.iter().filter(|e| e.is_fatal()).count(), "{} {file}", l.profile);
+    }
+}
+
+#[test]
+fn france_documents_get_only_their_syntax() {
+    if !catalog::catalog().iter().any(|i| i.profile.starts_with("fr/")) {
+        return;
+    }
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/france");
+    let all: Vec<&str> = catalog::profiles().into_iter().filter(|p| p.starts_with("fr/")).collect();
+    for (file, want) in [
+        ("UBL/EN16931/UC13_AUTOF202600028_EN16931_UBL_Commentee.xml", Syntax::Ubl),
+        ("CII/EN16931/UC13_AUTOF202600028_EN16931_CII_Commentee.xml", Syntax::Cii),
+        ("CDAR/UC1_F202500003_01-CDV-200_Deposee.xml", Syntax::Cdar),
+    ] {
+        let Ok(xml) = std::fs::read_to_string(dir.join(file)) else { continue };
+        let xml = xml.trim_start_matches('\u{feff}');
+        let doc = roxmltree::Document::parse(xml).unwrap();
+        assert_eq!(Syntax::detect(&doc), Some(want), "{file}");
+        let sel = Selection::new(all.clone()).unwrap();
+        assert!(sel.modules_for(want).iter().all(|m| m.syntax == want));
+        assert!(sel.validate(&doc).is_ok(), "{file}");
+    }
 }
 
 /// Mini-parseur JSON pour {"pkg": {"fichier": ["id", ...]}} (évite une dépendance serde).

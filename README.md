@@ -86,13 +86,56 @@ Coût vu depuis Go (validation Peppol complète = EN16931 + Peppol, 28 factures)
 **Build** : le build release prend ~3 min sur 2 cœurs (≈1 300 règles en code natif).
 Le build debug est rapide.
 
+## Choisir les jeux de règles à l'exécution
+
+Chaque jeu de règles compilé (un `.sch`) est décrit dans un **catalogue** : sa **syntaxe**
+(`ubl`, `cii`, `cdar`, `flux10`, déduite des espaces de noms du `.sch`), son **profil**
+(`peppol_en16931_ubl`, `fr/ubl/en16931`, `fr/facturx/basicwl`…, déduit du chemin) et sa
+**variante**. Une *sélection* choisit des profils et un niveau, puis ne fait tourner sur un
+document que les jeux de sa syntaxe (déduite de l'élément racine) : une facture UBL ne passe
+jamais par un jeu CII. On peut donc donner d'un coup les profils UBL et CII d'un même usage.
+
+**Niveau `strict` / `lenient`.** Les 8 fichiers `*_WARNING.sch` de France_RFE contiennent les
+*mêmes règles* (mêmes tests) que leur jumeau sans suffixe, avec des sévérités adoucies (sur UBL
+EN16931 : 149 règles passent de `fatal` à `warning`, 25 restent `fatal`). Ce sont deux versions
+d'un même contrôle : on prend l'une **ou** l'autre, les cumuler signalerait chaque règle deux fois.
+`strict` (défaut) = jeux d'origine ; `lenient` = variantes `_WARNING` quand elles existent.
+Les jeux sans jumeau (EN16931, Peppol, Flux10…) s'appliquent aux deux niveaux.
+
+```rust
+use schematron_codegen::catalog::{Level, Selection};
+let sel = Selection::new(["fr/ubl/en16931", "fr/cii/en16931"])?.level(Level::Lenient);
+let errors = sel.validate_str(&xml)?;   // Err : XML mal formé, syntaxe inconnue, aucun jeu pour cette syntaxe
+```
+
+```go
+sel, err := rules.NewSelection([]string{"fr/ubl/en16931", "fr/cii/en16931"}, rt.WithLevel(rt.LevelLenient))
+errs, err := sel.ValidateBytes(xml)
+```
+
+Un profil inconnu, une liste vide ou un document dont la syntaxe n'a aucun jeu dans la sélection
+sont des **erreurs**, jamais une validation « à vide ». `syntax(..)` / `rt.WithSyntax(..)` impose
+la syntaxe (erreur si le document en a une autre).
+
+```bash
+schval profiles
+schval check --profiles en16931_ubl,peppol_en16931_ubl facture.xml
+schval check --profiles fr/ubl/en16931,fr/cii/en16931 --level lenient facture.xml   # SCH_DIRS=france
+schvalgo check -profiles fr/ubl/en16931 -level lenient facture.xml
+```
+
+Le catalogue est généré en même temps que les règles (`build/catalog.rs`, partagé par `build.rs`
+et `sch2go -meta`), donc Rust et Go classent les fichiers de la même façon.
+
 ## Structure
 
 ```
 build.rs              entrée du build : schematron/*.sch -> generated_rules.rs
 build/schematron.rs   lecture du .sch (ns, let, pattern, rule, assert, report)
+build/catalog.rs      syntaxe / variante / profil d'un .sch (partagé avec sch2go -meta)
 build/xpath.rs        transpileur AST XPath -> Rust (types propagés, ExpectedType)
 build/emit.rs         module généré : Globals, une fn par règle, matchers, dispatch
+src/catalog.rs        catalogue + sélection à l'exécution (profils, niveau, syntaxe)
 src/runtime.rs        helpers zero-copy (#[inline]) + index par document + fonctions u:* Peppol
 src/lib.rs            API + tests unitaires (test_peppol.sch, exemples officiels)
 src/bin/schval.rs     CLI : list | validate | serve (HTTP) | bench

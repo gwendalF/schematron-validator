@@ -8,6 +8,7 @@
 //! let errors = schematron_codegen::validate_str("en16931_ubl", &xml).unwrap();
 //! ```
 
+pub mod catalog;
 pub mod runtime;
 
 /// Implémentations manuelles des fonctions non traduites (voir build.rs).

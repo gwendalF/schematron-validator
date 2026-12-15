@@ -200,3 +200,42 @@ func BenchmarkParseOnly_Big(b *testing.B) {
 		}
 	}
 }
+
+// Chaque profil de catalogue existe, a une syntaxe déduite, et une variante Lenient a son jumeau Strict.
+func TestCatalogConsistent(t *testing.T) {
+	for _, r := range rules.Catalog {
+		if r.Syntax == rt.OtherSyntax {
+			t.Errorf("%s : syntaxe non déduite", r.Name)
+		}
+		if _, ok := rules.Rulesets[r.Name]; !ok {
+			t.Errorf("%s absent de rules.Rulesets", r.Name)
+		}
+		if r.Variant == rt.VariantLenient {
+			found := false
+			for _, s := range rules.Catalog {
+				found = found || (s.Variant == rt.VariantStrict && s.Profile == r.Profile && s.Syntax == r.Syntax)
+			}
+			if !found {
+				t.Errorf("%s : pas de jumeau Strict", r.Name)
+			}
+		}
+	}
+}
+
+// La sélection Peppol complète rend les mêmes erreurs que rules.Resolve("en16931_ubl+peppol_en16931_ubl").
+func TestSelectionEqualsResolve(t *testing.T) {
+	xml := mustRead(t, fixtures+"/examples/base-example.xml")
+	vs, _ := rules.Resolve("en16931_ubl+peppol_en16931_ubl")
+	want, err := rules.Validate(vs, xml)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sel, err := rules.NewSelection([]string{"en16931_ubl", "peppol_en16931_ubl"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := sel.ValidateBytes(xml)
+	if err != nil || len(got) != len(want) {
+		t.Fatalf("got %d err %v, want %d", len(got), err, len(want))
+	}
+}

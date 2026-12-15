@@ -19,6 +19,8 @@
 //!   SCH_STRICT=1               échec du build s'il reste du travail manuel
 //!   SCH_QUIET=1                n'afficher que le résumé par module
 
+#[path = "build/catalog.rs"]
+mod catalog;
 #[path = "build/emit.rs"]
 mod emit;
 #[path = "build/schematron.rs"]
@@ -86,6 +88,10 @@ fn main() {
         "/// (nom du module, fonction de validation, assertions transpilées, assertions totales)\n\
          pub static RULESETS: &[(&str, fn(&roxmltree::Document) -> Vec<crate::runtime::ValidationError>, usize, usize)] = &[\n",
     );
+    let mut catalog = String::from(
+        "/// Métadonnées de chaque jeu de règles compilé (syntaxe, variante, profil) : voir `catalog`.\n\
+         pub static CATALOG: &[crate::catalog::Info] = &[\n",
+    );
     let mut manual_total = 0;
 
     for f in &files {
@@ -141,9 +147,16 @@ fn main() {
         registry.push_str(&format!(
             "    ({module:?}, {module}::validate, {module}::ASSERTS_COMPILED, {module}::ASSERTS_TOTAL),\n"
         ));
+        let m = catalog::classify(&root, f, &schema);
+        catalog.push_str(&format!(
+            "    crate::catalog::Info {{ name: {module:?}, syntax: crate::catalog::Syntax::{}, variant: crate::catalog::Variant::{}, profile: {:?}, validate: {module}::validate }},\n",
+            m.syntax, m.variant, m.profile
+        ));
     }
     registry.push_str("];\n");
+    catalog.push_str("];\n");
     out.push_str(&registry);
+    out.push_str(&catalog);
     fs::write(out_dir.join("generated_rules.rs"), out).unwrap();
 
     if strict && manual_total > 0 {
