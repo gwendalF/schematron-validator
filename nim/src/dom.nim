@@ -82,6 +82,13 @@ const Blancs = {' ', '\t', '\n', '\r'}
 const DebutNom = {'a'..'z', 'A'..'Z', '_', ':', '\x80'..'\xFF'}
 const CarNom = DebutNom + {'0'..'9', '-', '.'}
 
+proc ajouterTranche*(r: var string, s: string, debut, fin: int) {.inline.} =
+  ## r.add s[debut ..< fin], sans chaîne intermédiaire (bornes vérifiées).
+  if debut < 0 or fin > s.len or fin <= debut: return
+  let avant = r.len
+  r.setLen(avant + fin - debut)
+  copyMem(addr r[avant], unsafeAddr s[debut], fin - debut)
+
 func racine*(d: Doc): Idx = (if d.noeuds.len > 0: 0 else: Aucun)
 
 func texteDe*(d: Doc, p: Plage): string =
@@ -224,10 +231,7 @@ proc ajouterTexte(l: var Lecteur, debut, fin: int, entites: bool) =
     t.debut = l.doc.texte.len.int32
     l.doc.texte.add ancien
   if entites: l.decoder(debut, fin, l.doc.texte)
-  else:
-    let avant = l.doc.texte.len
-    l.doc.texte.setLen(avant + fin - debut)
-    copyMem(addr l.doc.texte[avant], unsafeAddr l.src[debut], fin - debut)
+  else: l.doc.texte.ajouterTranche(l.src, debut, fin)
   t.fin = l.doc.texte.len.int32
   l.doc.noeuds[n].texte = t
 
@@ -283,10 +287,7 @@ proc ouvrir(l: var Lecteur, a, b: int, noms: var Interner) =
       if l.doc.attrs[k].nom == nomAttr: (l.echouer("attribut en double : " & a.cle); return)
     let debut = l.doc.texte.len.int32
     if a.entites: l.decoder(a.debut, a.fin, l.doc.texte)
-    elif a.fin > a.debut:
-      let avant = l.doc.texte.len
-      l.doc.texte.setLen(avant + a.fin - a.debut)
-      copyMem(addr l.doc.texte[avant], unsafeAddr l.src[a.debut], a.fin - a.debut)
+    elif a.fin > a.debut: l.doc.texte.ajouterTranche(l.src, a.debut, a.fin)
     l.doc.attrs.add Attr(nom: nomAttr, valeur: Plage(debut: debut, fin: l.doc.texte.len.int32))
   noeud.attrsFin = l.doc.attrs.len.int32
   # chaîne des éléments de même nom : //x n'aura qu'à la suivre
@@ -370,7 +371,8 @@ proc chargerDoc*(xml: string, noms: var Interner): Chargement {.raises: [].} =
   var l = Lecteur(src: xml)
   # tailles typiques d'une facture : on évite de faire grandir les tableaux
   l.doc.noeuds = newSeqOfCap[Noeud](xml.len div 50 + 16)
-  l.doc.texte = newStringOfCap(xml.len div 3 + 64)
+  # le texte gardé est toujours plus court que l'entrée : jamais d'agrandissement
+  l.doc.texte = newStringOfCap(xml.len + 16)
   if l.commencePar("\xEF\xBB\xBF"): l.i = 3               # BOM UTF-8
   try:
     while not l.fini:
@@ -426,3 +428,36 @@ proc chargerDoc*(xml: string, noms: var Interner): Chargement {.raises: [].} =
   if l.erreur.len == 0 and l.doc.noeuds.len == 0: l.erreur = "document vide"
   if l.erreur.len > 0: Chargement(ok: false, erreur: l.erreur)
   else: Chargement(ok: true, doc: move l.doc)
+
+proc reetiqueter*(src: Doc, de: Interner, vers: var Interner): Doc {.raises: [].} =
+  ## Le même document, ses noms renumérotés pour un autre jeu (chaque jeu a
+  ## ses propres `Sym`, fixés à sa compilation). Valider une facture avec
+  ## EN16931 puis Peppol ne demande ainsi qu'une lecture : la copie des
+  ## tableaux et quelques dizaines de noms à convertir coûtent bien moins
+  ## qu'une seconde analyse du XML.
+  ## Les chaînes `suivantMemeNom` ne changent pas (même nom <=> même Sym dans
+  ## les deux numérotations) ; seul l'index de `premierParNom` change.
+  var table = newSeq[int32](de.len)          # Sym de -> Sym vers ; -2 : pas encore vu
+  for x in table.mitems: x = -2
+  template conv(s: Sym): Sym =
+    let k = int(int32(s))
+    if k < 0 or k >= table.len: SymAucun
+    else:
+      if table[k] == -2: table[k] = int32(vers.intern(de.nom(s)))
+      Sym(table[k])
+  result.texte = src.texte
+  result.noeuds = src.noeuds
+  for x in result.noeuds.mitems:
+    x.nom = conv(x.nom)
+    x.brut = conv(x.brut)
+  result.attrs = src.attrs
+  for a in result.attrs.mitems: a.nom = conv(a.nom)
+  for k, premier in src.premierParNom:
+    if premier == Aucun: continue
+    let s = int(int32(conv(Sym(k.int32))))
+    if s < 0: continue
+    while result.premierParNom.len <= s:
+      result.premierParNom.add Aucun
+      result.dernierParNom.add Aucun
+    result.premierParNom[s] = premier
+    result.dernierParNom[s] = src.dernierParNom[k]

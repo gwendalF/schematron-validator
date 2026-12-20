@@ -17,7 +17,7 @@ task genere, "première passe : écrit genere/*.nim (à relancer si un .sch ou s
 
 task tests, "toutes les suites de tests":
   for t in ["test_catalogue", "test_dom", "test_decimal", "test_regex", "test_validation",
-            "test_genere", "test_peppol_unit", "test_france"]:
+            "test_genere", "test_peppol_unit", "test_france", "test_une_lecture"]:
     exec "nim c -r -d:release --hints:off tests/" & t & ".nim"
 
 task lib, "libschval.so : tous les jeux compilés une fois, API C":

@@ -5,9 +5,9 @@
 ## fonctions de chaîne). Tout est `{.raises: [].}` : le code généré ne peut
 ## pas lever d'exception, le compilateur le vérifie.
 
-import std/[algorithm, strutils, unicode]
+import std/[algorithm, strutils, unicode, sets]
 import dom, interning, decimal, regex
-export dom, interning, decimal, regex
+export dom, interning, decimal, regex, sets
 
 {.push raises: [].}
 
@@ -130,17 +130,229 @@ proc ordonner(r: var seq[Item]) =
 
 # --- Étapes de chemin -------------------------------------------------------
 
+proc grandElement(d: Doc, n: Idx): bool {.inline.} =
+  ## Seulement la racine : pour un autre élément, il faudrait d'abord sauter
+  ## les maillons de la chaîne situés avant lui (toutes les lignes de
+  ## facture précédentes, pour cac:InvoiceLine).
+  n == 0 and d.noeuds[0].fin > 48
+
+proc enfantNommeDepuis(d: Doc, n: Idx, s: Sym, x0: Idx): Idx =
+  ## Premier enfant de n nommé s à partir de x0 inclus (x0 : un candidat de la
+  ## liste suivie). Pour la racine (une centaine d'enfants dans une facture),
+  ## la liste suivie est la chaîne des éléments de ce nom (dom.nim) : souvent
+  ## un ou deux maillons.
+  var x = x0
+  if grandElement(d, n):
+    let fin = d.noeuds[n].fin
+    while x != Aucun and x < fin:
+      if x > n and d.noeuds[x].parent == n: return x
+      x = d.noeuds[x].suivantMemeNom
+    Aucun
+  else:
+    while x != Aucun:
+      if d.noeuds[x].nom == s: return x
+      x = d.noeuds[x].frereSuivant
+    Aucun
+
+proc premierEnfantNomme*(d: Doc, n: Idx, s: Sym): Idx =
+  if n < 0 or n >= d.noeuds.len: return Aucun
+  if grandElement(d, n):
+    let k = int(int32(s))
+    if k < 0 or k >= d.premierParNom.len: return Aucun
+    var x = d.premierParNom[k]
+    while x != Aucun and x <= n: x = d.noeuds[x].suivantMemeNom
+    enfantNommeDepuis(d, n, s, x)
+  else:
+    enfantNommeDepuis(d, n, s, d.noeuds[n].premierEnfant)
+
+proc enfantNommeSuivant*(d: Doc, n: Idx, s: Sym, x: Idx): Idx =
+  enfantNommeDepuis(d, n, s,
+    (if grandElement(d, n): d.noeuds[x].suivantMemeNom else: d.noeuds[x].frereSuivant))
+
+iterator enfantsNommes*(d: Doc, n: Idx, s: Sym): Idx =
+  ## Enfants de n nommés s. Un seul `yield` : l'itérateur est recopié dans
+  ## chaque boucle fusionnée, et deux `yield` doubleraient le corps à chaque
+  ## niveau d'imbrication.
+  var x = premierEnfantNomme(d, n, s)
+  while x != Aucun:
+    yield x
+    x = enfantNommeSuivant(d, n, s, x)
+
 iterator enfantsDe(d: Doc, it: Item): Idx =
   if it.noeud == Aucun and it.attr < 0:
     if d.noeuds.len > 0: yield 0                # enfant du document : la racine
   elif estElement(it):
     for e in d.enfants(it.noeud): yield e
 
+# Itérateurs des étapes, pour les chemins fusionnés (fusion.nim) : ils
+# parcourent le DOM sans construire de seq.
+iterator unSeul*(x: Item): Item = yield x
+proc premierEnfantItem(d: Doc, it: Item, s: Sym): Idx =
+  if it.noeud == Aucun and it.attr < 0:                  # enfant du document
+    (if d.noeuds.len > 0 and d.noeuds[0].nom == s: 0 else: Aucun)
+  elif estElement(it): premierEnfantNomme(d, it.noeud, s)
+  else: Aucun
+
+proc enfantSuivantItem(d: Doc, it: Item, s: Sym, x: Idx): Idx =
+  if it.noeud == Aucun: Aucun else: enfantNommeSuivant(d, it.noeud, s, x)
+
+iterator iterEnfantsNom*(d: Doc, it: Item, s: Sym): Item =
+  var x = premierEnfantItem(d, it, s)
+  while x != Aucun:
+    yield itemDe(x)
+    x = enfantSuivantItem(d, it, s, x)
+proc attributNomme(d: Doc, it: Item, s: Sym): int32 =
+  ## L'attribut s de it (un élément n'en a qu'un de chaque nom), ou -1.
+  if estElement(it):
+    for k in d.noeuds[it.noeud].attrsDebut ..< d.noeuds[it.noeud].attrsFin:
+      if d.attrs[k].nom == s: return k
+  -1
+
+iterator iterAttributsNom*(d: Doc, it: Item, s: Sym): Item =
+  let k = attributNomme(d, it, s)
+  if k >= 0: yield Item(noeud: it.noeud, attr: k)
+iterator iterDescendantsOuSoi*(d: Doc, it: Item): Item =
+  ## it puis ses descendants éléments, dans l'ordre du document (ils sont
+  ## contigus : ]n, fin[). Un seul `yield`, comme les autres.
+  var (k, fin) =
+    if it.attr >= 0: (0'i32, 0'i32)
+    elif it.noeud == Aucun: (0'i32, d.noeuds.len.int32)
+    elif it.noeud < d.noeuds.len: (it.noeud + 1, d.noeuds[it.noeud].fin)
+    else: (0'i32, 0'i32)
+  var cour = it
+  while true:
+    yield cour
+    if k >= fin: break
+    cour = itemDe(k)
+    inc k
+
+type Paire* = object
+  ## Résultat d'un chemin fusionné dont on attend une seule valeur : le
+  ## premier nœud trouvé et le nombre de nœuds (arrêté à 2 : plus, c'est
+  ## déjà une erreur XPath).
+  it*: Item
+  n*: int
+func paire*(x: Item): Paire = Paire(it: x, n: 1)
+func reunir*(a, b: Paire): Paire =
+  ## Les deux branches (sans nœud commun) d'une union.
+  Paire(it: (if a.n > 0: a.it else: b.it), n: a.n + b.n)
+func pasDePaire*(): Paire = Paire(it: docItem(), n: 0)
+
+const ProfondeurMax = 16
+
+iterator iterChemin*(d: Doc, depart: Item, noms: openArray[Sym]): Item =
+  ## Les nœuds de depart/a/b/c (étapes enfant nommées), sans seq, en
+  ## profondeur d'abord avec une petite pile. Un seul `yield` : une boucle
+  ## quel que soit le nombre d'étapes (code généré compact).
+  var pile: array[ProfondeurMax, Idx]
+  var niveau = 0
+  let n = min(noms.len, ProfondeurMax)
+  if n > 0:
+    pile[0] = premierEnfantItem(d, depart, noms[0])
+    while niveau >= 0:
+      let x = pile[niveau]
+      if x == Aucun:
+        dec niveau
+        if niveau >= 0:
+          pile[niveau] = (if niveau == 0: enfantSuivantItem(d, depart, noms[0], pile[0])
+                          else: enfantNommeSuivant(d, pile[niveau - 1], noms[niveau], pile[niveau]))
+      elif niveau == n - 1:
+        yield itemDe(x)
+        pile[niveau] = (if niveau == 0: enfantSuivantItem(d, depart, noms[0], x)
+                        else: enfantNommeSuivant(d, pile[niveau - 1], noms[niveau], x))
+      else:
+        inc niveau
+        pile[niveau] = premierEnfantNomme(d, x, noms[niveau])
+
+proc paireChemin*(d: Doc, depart: Item, noms: openArray[Sym]): Paire =
+  ## La valeur unique de depart/a/b/c : premier nœud et nombre (arrêté à 2).
+  result = pasDePaire()
+  for x in iterChemin(d, depart, noms):
+    if result.n == 0: result.it = x
+    inc result.n
+    if result.n > 1: break
+
+proc paireChemin*(d: Doc, depart: seq[Item], noms: openArray[Sym]): Paire =
+  result = pasDePaire()
+  for it in depart:
+    result = reunir(result, paireChemin(d, it, noms))
+    if result.n > 1: break
+
+proc existeChemin*(d: Doc, depart: seq[Item], noms: openArray[Sym]): bool =
+  for it in depart:
+    for x in iterChemin(d, it, noms): return true
+
+proc compterChemin*(d: Doc, depart: Item, noms: openArray[Sym]): int =
+  for x in iterChemin(d, depart, noms): inc result
+
+proc compterChemin*(d: Doc, depart: seq[Item], noms: openArray[Sym]): int =
+  for it in depart: result += compterChemin(d, it, noms)
+
+proc comparerChemin*[T](d: Doc, depart: Item, noms: openArray[Sym], v: T, op: OpCmp): bool =
+  ## depart/a/b = v (comparaison générale : un des nœuds suffit).
+  mixin comparerUn                  # surcharges définies plus bas
+  for x in iterChemin(d, depart, noms):
+    if comparerUn(d, x, v, op): return true
+
+proc comparerChemin*[T](d: Doc, depart: seq[Item], noms: openArray[Sym], v: T, op: OpCmp): bool =
+  for it in depart:
+    if comparerChemin(d, it, noms, v, op): return true
+
+proc attributSuivant(d: Doc, s: Sym, k0: int32): int32 =
+  var k = k0
+  while k < d.attrs.len.int32:
+    if d.attrs[k].nom == s: return k
+    inc k
+  -1
+
+proc elementDeAttribut(d: Doc, k: int32): Idx =
+  ## L'élément qui porte l'attribut k (les attributs sont rangés par élément,
+  ## dans l'ordre du document) : recherche dichotomique sur attrsDebut.
+  var (bas, haut) = (0, d.noeuds.high)
+  while bas < haut:
+    let m = (bas + haut + 1) div 2
+    if d.noeuds[m].attrsDebut <= k: bas = m else: haut = m - 1
+  Idx(bas)
+
+iterator iterTousAttributs*(d: Doc, s: Sym): Item =
+  ## //@s : tous les attributs de ce nom, dans l'ordre du document.
+  var k = attributSuivant(d, s, 0)
+  while k >= 0:
+    yield Item(noeud: elementDeAttribut(d, k), attr: k)
+    k = attributSuivant(d, s, k + 1)
+
+proc premierNomme(d: Doc, s: Sym): Idx =
+  let k = int(int32(s))
+  if k >= 0 and k < d.premierParNom.len: d.premierParNom[k] else: Aucun
+
+iterator iterTousNommes*(d: Doc, s: Sym): Item =
+  var x = premierNomme(d, s)
+  while x != Aucun:
+    yield itemDe(x)
+    x = d.noeuds[x].suivantMemeNom
+
+template compter*(src, x, valeur: untyped): int =
+  ## Somme de `valeur` (un entier) pour chaque x de src.
+  block:
+    var t = 0
+    for x in src: t += valeur
+    t
+
+template unique*(src, x, valeur: untyped): Paire =
+  block:
+    var r = pasDePaire()
+    for x in src:
+      let v = valeur
+      if v.n > 0:
+        if r.n == 0: r.it = v.it
+        r.n += v.n
+        if r.n > 1: break
+    r
+
 proc enfantsNom*(d: Doc, src: seq[Item], s: Sym): seq[Item] =
   for it in src:
-    for e in d.enfantsDe(it):
-      if d.noeuds[e].nom == s: result.add itemDe(e)
-  ordonner(result)
+    for x in d.iterEnfantsNom(it, s): result.add x
+  if src.len > 1: ordonner(result)
 
 proc enfantsTous*(d: Doc, src: seq[Item]): seq[Item] =
   for it in src:
@@ -346,8 +558,8 @@ func nomDe*(d: Doc, n: Idx): Sym =
 
 proc existeDepuis(d: Doc, n: Idx, noms: openArray[Sym], k: int): bool =
   if k == noms.len: return true
-  for e in d.enfants(n):
-    if d.noeuds[e].nom == noms[k] and existeDepuis(d, e, noms, k + 1): return true
+  for e in d.enfantsNommes(n, noms[k]):
+    if existeDepuis(d, e, noms, k + 1): return true
 
 proc existeChemin*(d: Doc, depart: Item, noms: openArray[Sym]): bool =
   ## exists(a/b/c) depuis `depart`, sans construire de séquence.
@@ -361,8 +573,7 @@ proc existeChemin*(d: Doc, depart: Item, noms: openArray[Sym]): bool =
 
 proc compterDepuis(d: Doc, n: Idx, noms: openArray[Sym], k: int): int =
   if k == noms.len: return 1
-  for e in d.enfants(n):
-    if d.noeuds[e].nom == noms[k]: result += compterDepuis(d, e, noms, k + 1)
+  for e in d.enfantsNommes(n, noms[k]): result += compterDepuis(d, e, noms, k + 1)
 
 proc compteChemin*(d: Doc, depart: Item, noms: openArray[Sym]): Dec =
   ## count(a/b/c) depuis `depart`.
@@ -376,11 +587,14 @@ proc compteChemin*(d: Doc, depart: Item, noms: openArray[Sym]): Dec =
 
 # --- Valeurs ------------------------------------------------------------------
 
+proc ajouterPlage(d: Doc, p: Plage, r: var string) =
+  r.ajouterTranche(d.texte, p.debut, p.fin)
+
 proc texteRecursif(d: Doc, n: Idx, r: var string) =
   ## Valeur textuelle d'un élément : son texte et celui de ses descendants.
   ## (Le DOM concatène le texte direct ; l'entrelacement exact texte/enfants
   ## n'a pas d'importance pour des factures, qui n'ont pas de contenu mixte.)
-  r.add d.texteDe(d.noeuds[n].texte)
+  d.ajouterPlage(d.noeuds[n].texte, r)
   for e in d.enfants(n): texteRecursif(d, e, r)
 
 proc chaineDe*(d: Doc, it: Item): string =
@@ -388,6 +602,8 @@ proc chaineDe*(d: Doc, it: Item): string =
     if it.attr < d.attrs.len: d.texteDe(d.attrs[it.attr].valeur) else: ""
   elif it.noeud == Aucun:
     (if d.noeuds.len > 0: (var r = ""; texteRecursif(d, 0, r); r) else: "")
+  elif it.noeud < d.noeuds.len and d.noeuds[it.noeud].premierEnfant == Aucun:
+    d.texteDe(d.noeuds[it.noeud].texte)        # cas courant : une seule copie
   else:
     var r = ""
     texteRecursif(d, it.noeud, r)
@@ -415,6 +631,10 @@ proc nonBlanc*(d: Doc, src: seq[Item]): bool =
   if src.len > 1: erreurXPath = true          # normalize-space(plusieurs nœuds)
   src.len > 0 and nonBlanc(d, src[0])
 
+proc nonBlancPaire*(d: Doc, p: Paire): bool =
+  if p.n > 1: erreurXPath = true
+  p.n > 0 and nonBlanc(d, p.it)
+
 proc premiereChaine*(d: Doc, src: seq[Item]): string =
   ## Une valeur chaîne là où XPath n'en permet qu'une (argument de fonction…).
   if src.len > 1: erreurXPath = true
@@ -424,6 +644,17 @@ proc decStrict*(s: string): Dec =
   ## Conversion qui échoue « comme XPath » : invalide -> erreur dynamique.
   result = parseDec(s)
   if not result.ok: erreurXPath = true
+
+proc premiereChainePaire*(d: Doc, p: Paire): string =
+  if p.n > 1: erreurXPath = true
+  if p.n > 0: chaineDe(d, p.it) else: ""
+
+proc decDePaire*(d: Doc, p: Paire): Dec =
+  if p.n > 1: erreurXPath = true
+  if p.n > 0: decStrict(chaineDe(d, p.it)) else: Absent
+
+proc nombreDePaire*(d: Doc, p: Paire): Dec =
+  if p.n > 0: parseDec(chaineDe(d, p.it)) else: Absent
 
 proc decDe*(d: Doc, src: seq[Item]): Dec =
   ## xs:decimal(chemin) : séquence vide -> absent ; plusieurs nœuds ou texte
@@ -438,10 +669,12 @@ proc nombreDe*(d: Doc, src: seq[Item]): Dec =
 proc decimauxDe*(d: Doc, src: seq[Item]): seq[Dec] =
   for it in src: result.add decStrict(chaineDe(d, it))
 
-proc lire*[T](v: T, enErreur: bool): T =
+template lire*(v: typed, enErreur: bool): untyped =
   ## Lecture d'une variable globale : son erreur éventuelle se propage ici,
   ## là où Saxon (évaluation paresseuse) la rencontrerait.
-  if enErreur: erreurXPath = true
+  ## Template et non proc : une proc renverrait une copie de la valeur (une
+  ## liste de 180 codes recopiée à chaque test).
+  (if enErreur: erreurXPath = true)
   v
 
 func versChaine*(x: Dec): string = (if x.ok: $x else: "")
@@ -484,9 +717,56 @@ func comparer*(a, b: Dec, op: OpCmp): bool =
   a.ok and b.ok and appliquer(op, cmpDec(a, b))
 func comparer*(a, b: bool, op: OpCmp): bool = appliquer(op, cmp(ord(a), ord(b)))
 
+proc plageSimple(d: Doc, it: Item): (bool, Plage) =
+  ## La valeur textuelle de it est-elle une tranche du buffer de texte
+  ## (attribut, ou élément sans enfant) ? Alors on la compare sans la copier.
+  if it.attr >= 0:
+    if it.attr < d.attrs.len: return (true, d.attrs[it.attr].valeur)
+    return (true, Plage())
+  if it.noeud >= 0 and it.noeud < d.noeuds.len and d.noeuds[it.noeud].premierEnfant == Aucun:
+    return (true, d.noeuds[it.noeud].texte)
+  (false, Plage())
+
+proc cmpTexte(d: Doc, p: Plage, b: string): int =
+  let (debut, fin) = (max(p.debut, 0), min(p.fin, d.texte.len.int32))
+  let n = int(max(fin - debut, 0))
+  let m = min(n, b.len)
+  if m > 0:
+    let c = cmpMem(unsafeAddr d.texte[debut], unsafeAddr b[0], m)
+    if c != 0: return c
+  cmp(n, b.len)
+
+proc comparerUn*(d: Doc, it: Item, b: string, op: OpCmp): bool =
+  let (simple, p) = plageSimple(d, it)
+  if simple: appliquer(op, cmpTexte(d, p, b))
+  else: comparer(chaineDe(d, it), b, op)
+
 proc comparer*(d: Doc, a: seq[Item], b: string, op: OpCmp): bool =
   for it in a:
-    if comparer(chaineDe(d, it), b, op): return true
+    if comparerUn(d, it, b, op): return true
+
+proc motsEntoures*(liste: string): HashSet[string] =
+  ## Les mots de la liste qui ont une espace de chaque côté : ceux que
+  ## contains(liste, concat(' ', x, ' ')) peut trouver.
+  let mots = liste.split(' ')
+  for k in 1 ..< mots.high: result.incl mots[k]
+
+proc contientMot*(ens: HashSet[string], liste, x: string): bool =
+  ## contains(liste, concat(' ', x, ' ')), la liste étant découpée en mots
+  ## dans `ens`. Exact tant que x n'a ni espace ni n'est vide (sinon on
+  ## cherche comme XPath).
+  if x.len == 0 or ' ' in x: liste.contains(' ' & x & ' ')
+  else: x in ens
+
+proc dansEnsemble*(d: Doc, a: seq[Item], ens: HashSet[string]): bool =
+  ## some $c in $liste satisfies A = $c, la liste étant constante : une
+  ## recherche dans une table au lieu de comparer A à chaque code.
+  for it in a:
+    if chaineDe(d, it) in ens: return true
+proc dansEnsemble*(a: string, ens: HashSet[string]): bool = a in ens
+proc dansEnsemble*(a: seq[string], ens: HashSet[string]): bool =
+  for x in a:
+    if x in ens: return true
 
 proc comparer*(d: Doc, a: seq[Item], b: Dec, op: OpCmp): bool =
   ## Nœud comparé à un nombre : XPath convertit le texte (erreur si invalide).
@@ -499,21 +779,34 @@ proc comparer*(d: Doc, a, b: seq[Item], op: OpCmp): bool =
     for y in b:
       if comparer(sx, chaineDe(d, y), op): return true
 
-proc comparer*(d: Doc, a: seq[Item], b: bool, op: OpCmp): bool =
+proc comparerUn*(d: Doc, it: Item, b: bool, op: OpCmp): bool =
   ## cbc:ChargeIndicator = false() : XPath 2.0 convertit le TEXTE du nœud en
   ## booléen ("true"/"1", "false"/"0") ; une autre valeur ne correspond pas.
+  let v = chaineDe(d, it).strip
+  if v in ["true", "1"]: comparer(true, b, op)
+  elif v in ["false", "0"]: comparer(false, b, op)
+  else:
+    erreurXPath = true            # « … cannot be cast to a boolean »
+    false
+
+proc comparer*(d: Doc, a: seq[Item], b: bool, op: OpCmp): bool =
   for it in a:
-    let v = chaineDe(d, it).strip
-    if v in ["true", "1"]:
-      if comparer(true, b, op): return true
-    elif v in ["false", "0"]:
-      if comparer(false, b, op): return true
-    else:
-      erreurXPath = true            # « … cannot be cast to a boolean »
+    if comparerUn(d, it, b, op): return true
 
 func comparer*(a: seq[Dec], b: Dec, op: OpCmp): bool =
   for x in a:
     if comparer(x, b, op): return true
+
+proc comparerUn*(d: Doc, it: Item, b: Dec, op: OpCmp): bool =
+  comparer(decStrict(chaineDe(d, it)), b, op)
+proc comparerUn*(d: Doc, it: Item, b: seq[Item], op: OpCmp): bool =
+  let sx = chaineDe(d, it)
+  for y in b:
+    if comparer(sx, chaineDe(d, y), op): return true
+proc comparerUn*(d: Doc, it: Item, b: seq[string], op: OpCmp): bool =
+  let sx = chaineDe(d, it)
+  for y in b:
+    if comparer(sx, y, op): return true
 
 proc comparer*(d: Doc, a: seq[Item], b: seq[string], op: OpCmp): bool =
   for it in a:
@@ -562,8 +855,24 @@ func extremum*(xs: seq[Dec], plusGrand: bool): Dec =
 
 # --- Fonctions XPath sur les chaînes -------------------------------------------
 
-func normaliserEspaces*(s: string): string =
+func dejaNormalise(s: string): bool =
+  ## Pas de blanc au bord, ni d'autre blanc qu'une espace seule entre deux mots.
+  if s.len == 0: return true
+  if s[0] in {' ', '\t', '\n', '\r'} or s[^1] in {' ', '\t', '\n', '\r'}: return false
+  for k in 0 ..< s.len:
+    case s[k]
+    of '\t', '\n', '\r': return false
+    of ' ':
+      if s[k + 1] == ' ': return false      # k < s.high : s[^1] n'est pas un blanc
+    else: discard
+  true
+
+func normaliserEspaces*(s: sink string): string =
   ## normalize-space() : blancs XML seulement (pas les espaces Unicode).
+  ## Cas courant, la valeur est déjà propre (« AE », « 100.00 ») : elle est
+  ## rendue telle quelle, sans nouvelle chaîne.
+  if dejaNormalise(s): return s
+  result = newStringOfCap(s.len)
   var mot = false
   for c in s:
     if c in {' ', '\t', '\n', '\r'}:
@@ -598,9 +907,14 @@ func ascii(s: string): bool =
     if ord(ch) >= 128: return false
   true
 
-func majuscules*(s: string): string =
-  ## upper-case() ; chemin rapide pour l'ASCII (codes, devises…)
-  if ascii(s): s.toUpperAscii else: unicode.toUpper(s)
+func majuscules*(s: sink string): string =
+  ## upper-case() ; chemin rapide pour l'ASCII (codes, devises…), et aucune
+  ## copie si la valeur est déjà en majuscules (« VAT »)
+  if ascii(s):
+    for c in s:
+      if c in {'a'..'z'}: return s.toUpperAscii
+    s
+  else: unicode.toUpper(s)
 
 func minuscules*(s: string): string =
   if ascii(s): s.toLowerAscii else: unicode.toLower(s)
@@ -760,6 +1074,24 @@ type
     chercher*: proc (id: string): int {.nimcall, raises: [].}
     nonTraduites*: seq[(string, string)]
     nbAssertions*: int
+
+type Validation* = object
+  ## Résultat de validerJeux : le XML illisible, ou les erreurs de chaque jeu.
+  erreurXml*: string
+  erreurs*: seq[seq[Erreur]]            ## une liste par jeu, dans l'ordre donné
+
+proc validerJeux*(jeux: openArray[Jeu], xml: string): Validation {.raises: [].} =
+  ## Valide une facture avec plusieurs jeux (EN16931 puis Peppol…) en ne la
+  ## lisant qu'une fois : les jeux suivants reçoivent le document renuméroté
+  ## (dom.reetiqueter).
+  if jeux.len == 0: return
+  var n0 = jeux[0].interner()
+  let c = chargerDoc(xml, n0)
+  if not c.ok: return Validation(erreurXml: c.erreur)
+  result.erreurs.add jeux[0].valider(c.doc, n0)
+  for k in 1 ..< jeux.len:
+    var nk = jeux[k].interner()
+    result.erreurs.add jeux[k].valider(reetiqueter(c.doc, n0, nk), nk)
 
 proc moduloChaine*(s: string, m: Dec, entier: bool): Dec =
   ## xs:integer(s) (ou xs:decimal(s)) mod m, où s peut dépasser 64 bits (un IBAN converti en

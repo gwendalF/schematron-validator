@@ -30,7 +30,7 @@ mesurer("EN16931 (lecture + valid.)"):
   if c.ok: discard en16931UblValider(c.doc, n)
 
 # --- Même protocole que benches/validate.rs (Rust) : le corpus entier --------
-import std/[os, algorithm]
+import std/os
 var corpus: seq[string]
 for f in walkFiles("../tests/fixtures/examples/*.xml"): corpus.add readFile(f)
 template mesurerCorpus(titre: string, corps: untyped) =
@@ -52,7 +52,15 @@ mesurerCorpus("corpus, EN16931           "):
 mesurerCorpus("corpus, EN16931 + Peppol  "):
   var n = en16931UblInterner()
   let c = chargerDoc(xml, n)
+  if c.ok:
+    discard en16931UblValider(c.doc, n)
+    var n2 = peppolInterner()
+    let d2 = reetiqueter(c.doc, n, n2)  # une seule lecture : noms renumérotés pour Peppol
+    discard peppolValider(d2, n2)
+mesurerCorpus("corpus, EN16931 + Peppol, 2 lectures"):
+  var n = en16931UblInterner()
+  let c = chargerDoc(xml, n)
   if c.ok: discard en16931UblValider(c.doc, n)
   var n2 = peppolInterner()
-  let c2 = chargerDoc(xml, n2)          # 2e lecture : chaque jeu a ses propres Sym
+  let c2 = chargerDoc(xml, n2)
   if c2.ok: discard peppolValider(c2.doc, n2)

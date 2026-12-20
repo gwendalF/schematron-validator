@@ -12,9 +12,9 @@
 ##     ...
 ##     else: -1
 
-import std/[macros, strutils]
+import std/macros
 import std/os
-import modele, interning, xpath, traducteur, rt, natif
+import modele, interning, xpath, traducteur, rt, natif, fusion
 export modele, interning, rt, natif
 
 func aPlat(s: Schematron): seq[RegleInfo] =
@@ -188,12 +188,26 @@ proc genererValidateur(nom: NimNode, chemin: string): NimNode =
       champs.add newIdentDefs(champErr, ident"bool")
       # une petite proc par variable plutôt qu'une énorme fonction de validation
       let nomCalcul = ident($nom & "Globale" & $k)
-      let (code, typ) = (t.code, nimType(t.typ))
-      emettreAvant()
+      let (code, typ) = (fusionner(t.code), nimType(t.typ))
+      for x in c.avant: procsGlobales.add x      # après le type des globales
+      c.avant.setLen 0
       procsGlobales.add quote do:
         proc `nomCalcul`(`d`: Doc, `noms`: Interner, `g`: `tGlob`): `typ` {.raises: [].} =
           let `c0` = docItem()
           `code`
+      if c.estConstante(arbre):
+        # Indépendante du document (listes de codes `tokenize('AD AE …')`) :
+        # calculée une fois au chargement du module, pas à chaque facture.
+        let val = ident($nom & "Val" & $k)
+        let err = ident($nom & "ErrVal" & $k)
+        procsGlobales.add quote do:
+          erreurXPath = false
+          let `val` = `nomCalcul`(Doc(), default(Interner), default(`tGlob`))
+          let `err` = erreurXPath
+        c.vars.add Var(nom: v.nom, code: newCall(ident"lire", val, err), typ: t.typ,
+                       constante: true,
+                       litteral: (if arbre.kind == eChaine: arbre else: nil))
+        continue
       calculs.add quote do:
         erreurXPath = false
         `g`.`champ` = `nomCalcul`(`d`, `noms`, `g`)
@@ -235,7 +249,7 @@ proc genererValidateur(nom: NimNode, chemin: string): NimNode =
           utilises.add "motif " & r.context
       if condMotif.isNil:
         let arbre = analyserXPath(r.context)
-        condMotif = c.motif(n, arbre)
+        condMotif = fusionner(c.motif(n, arbre))
         (tous, cles) = c.clesMotif(arbre)
     except NonSupporte as e:
       for a in r.asserts: nonTraduites.add (a.id, "contexte « " & r.context & " » : " & e.msg)
@@ -257,7 +271,7 @@ proc genererValidateur(nom: NimNode, chemin: string): NimNode =
         let t = c.traduire(analyserXPath(v.valeur))
         let local = ident("l_" & identNim(v.nom))
         let localErr = ident("e_" & identNim(v.nom))
-        let code = t.code
+        let code = fusionner(t.code)
         # l'erreur dynamique éventuelle de la variable est gardée, et se
         # propage aux assertions qui la lisent (évaluation paresseuse de Saxon)
         entete.add quote do:
@@ -281,7 +295,7 @@ proc genererValidateur(nom: NimNode, chemin: string): NimNode =
             utilises.add "assertion " & a.id
             inc nbNatives
         if cond.isNil:
-          cond = c.versBoolPublic(c.traduire(analyserXPath(a.test)))
+          cond = fusionner(c.versBoolPublic(c.traduire(analyserXPath(a.test))))
         if a.genre == gAssert: cond = prefix(newPar(cond), "not")
         let k = infos.len
         infos.add InfoAssertion(id: a.id, flag: a.flag, message: a.message)

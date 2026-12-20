@@ -8,7 +8,7 @@
 ## Le code produit n'appelle que des fonctions de `rt.nim`, par leur nom :
 ## le module appelant doit donc voir `rt` (le générateur l'exporte).
 
-import std/[macros, strutils, os]
+import std/[macros, strutils, os, sequtils]
 import modele, xpath, interning, decimal, regex, dom, natif
 
 type
@@ -34,6 +34,7 @@ type
     code*: NimNode
     typ*: Typ
     litteral*: Expr             ## si la variable vaut une chaîne littérale
+    constante*: bool            ## valeur indépendante du document
 
   Ctx* = object
     ns*: seq[Liaison]
@@ -621,6 +622,16 @@ proc appel(c: var Ctx, e: Expr): Tr =
     Tr(code: (if e.fonction == "empty": prefix(newPar(b), "not") else: b), typ: yBool)
   of "contains", "starts-with", "ends-with":
     e.nbArgs([2])
+    if e.fonction == "contains" and e.args[0].kind == eChaine and e.args[1].kind == eAppel and
+       e.args[1].fonction == "concat" and e.args[1].args.len == 3 and
+       e.args[1].args[0].kind == eChaine and e.args[1].args[0].texte == " " and
+       e.args[1].args[2].kind == eChaine and e.args[1].args[2].texte == " ":
+      # contains(' AA AB AC … ', concat(' ', X, ' ')) : liste de codes ; une
+      # table au lieu de chercher dans une chaîne de 2 Ko
+      let lit = e.args[0].texte
+      let ens = c.constante(newCall(ident"motsEntoures", newLit(lit)))
+      let x = c.versChaine(c.traduire(e.args[1].args[1]))
+      return Tr(code: newCall(ident"contientMot", ens, newLit(lit), x), typ: yBool)
     let f = (case e.fonction
              of "contains": "contient"
              of "starts-with": "commencePar"
@@ -790,10 +801,79 @@ proc lierSeq(c: var Ctx, nom: string, t: Tr): Liaison2 =
   of yBool: (result.source, result.typ) = (prefix(nnkBracket.newTree(t.code), "@"), yBool)
   c.vars.add Var(nom: nom, code: valeur, typ: result.typ)
 
+const fonctionsPures = ["tokenize", "concat", "upper-case", "lower-case", "substring",
+  "normalize-space", "string", "string-join", "xs:decimal", "xs:integer", "number",
+  "string-length", "true", "false", "not", "replace", "translate", "contains",
+  "starts-with", "ends-with", "matches", "substring-before", "substring-after"]
+
+proc estConstante*(c: Ctx, e: Expr): bool =
+  ## Vrai si la valeur ne dépend pas du document : ni chemin, ni « . », ni
+  ## fonction qui lit le contexte (string() sans argument…), ni variable qui
+  ## en dépend. Une telle valeur est calculée une fois pour toutes.
+  if e.isNil: return true
+  case e.kind
+  of eChaine, eNombre: true
+  of eVariable:
+    for k in countdown(c.vars.high, 0):
+      if c.vars[k].nom == e.texte: return c.vars[k].constante
+    false
+  of eAppel:
+    if e.fonction notin fonctionsPures: return false
+    if e.args.len == 0 and e.fonction notin ["true", "false"]: return false
+    for a in e.args:
+      if not c.estConstante(a): return false
+    true
+  of eBinaire: c.estConstante(e.gauche) and c.estConstante(e.droite)
+  of eNegation: c.estConstante(e.operande)
+  of eSi: c.estConstante(e.condition) and c.estConstante(e.alors) and
+          c.estConstante(e.sinon)
+  of eSequence:
+    for a in e.elements:
+      if not c.estConstante(a): return false
+    true
+  else: false
+
+proc utiliseVariable(e: Expr, nom: string): bool =
+  ## L'expression lit-elle $nom ? (prudent : vrai pour ce qu'on ne parcourt pas)
+  if e.isNil: return false
+  case e.kind
+  of eChaine, eNombre, eContexte: false
+  of eVariable: e.texte == nom
+  of eAppel: e.args.anyIt(utiliseVariable(it, nom))
+  of eBinaire: utiliseVariable(e.gauche, nom) or utiliseVariable(e.droite, nom)
+  of eNegation: utiliseVariable(e.operande, nom)
+  of eSi: utiliseVariable(e.condition, nom) or utiliseVariable(e.alors, nom) or
+          utiliseVariable(e.sinon, nom)
+  of eSequence: e.elements.anyIt(utiliseVariable(it, nom))
+  of eChemin:
+    if utiliseVariable(e.depart, nom): return true
+    for et in e.etapes:
+      if et.predicats.anyIt(utiliseVariable(it, nom)): return true
+    false
+  else: true
+
 proc quantifiee(c: var Ctx, e: Expr): Tr =
   ## some/every $a in A, $b in B satisfies C
   ##   -> quelque(A, a, quelque(B, b, C))   (chaque pour every)
   ## templates de rt.nim : arrêt au premier exemple / contre-exemple.
+  # some $code in <liste constante> satisfies A = $code  ->  A dans une table
+  if not e.chaque and e.liaisons.len == 1 and e.satisfait.kind == eBinaire and
+     e.satisfait.op == "=" and c.estConstante(e.liaisons[0][1]):
+    let (nom, src) = e.liaisons[0]
+    let b = e.satisfait
+    let autre =
+      if b.droite.kind == eVariable and b.droite.texte == nom: b.gauche
+      elif b.gauche.kind == eVariable and b.gauche.texte == nom: b.droite
+      else: nil
+    if not autre.isNil and not utiliseVariable(autre, nom):
+      let liste = c.traduire(src)
+      if liste.typ == yChaines:
+        let a = c.traduire(autre)
+        if a.typ in {yNoeuds, yChaine, yChaines}:
+          let ens = c.constante(newCall(ident"toHashSet", liste.code))
+          let code = if a.typ == yNoeuds: newCall(ident"dansEnsemble", c.d, a.code, ens)
+                     else: newCall(ident"dansEnsemble", a.code, ens)
+          return Tr(code: code, typ: yBool)
   let nbVars = c.vars.len
   var liaisons: seq[Liaison2]
   for (nom, src) in e.liaisons: liaisons.add c.lier(nom, src)
