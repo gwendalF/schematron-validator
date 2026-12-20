@@ -477,6 +477,32 @@ l'étape 7 (minimum de plusieurs séries) :
 Saxon : XSLT compilé une fois, processus chaud (`scripts/saxonc_ref.py`) ;
 Rust : `cargo bench` (Criterion) ; Go : `go test ./rules -bench`.
 
+### Factures France
+
+`tests/bench_france.nim`, sur les factures officielles de `tests/fixtures/france`,
+par flux. « Jeu principal » : les règles EN16931 / EXTENDED du format ; « flux
+complet » : avec en plus BR-FR et ses avertissements, en une seule lecture.
+Temps par facture, minimum de plusieurs séries (VM bruitée) ; Saxon-HE
+(SaxonC) avec les mêmes `.sch` convertis par `scripts/sch2xslt.py`, XSLT
+compilé une fois.
+
+| flux | factures | Nim principal | Nim complet | Go principal | Go complet | Saxon principal | Saxon complet |
+|---|---|---|---|---|---|---|---|
+| UBL EN16931 | 8 | **0,32 ms** | **0,75 ms** | 1,73 ms | 1,96 ms | 4,1 ms | 14,4 ms |
+| UBL EXTENDED-CTC-FR | 5 | **0,53 ms** | **1,20 ms** | 2,13 ms | 3,71 ms | 10,1 ms | 29,5 ms |
+| CII EN16931 | 8 | **0,26 ms** | **0,56 ms** | 0,64 ms | 1,19 ms | 3,4 ms | 14,6 ms |
+| CII EXTENDED-CTC-FR | 5 | **0,46 ms** | **0,98 ms** | 1,25 ms | 2,39 ms | 6,0 ms | 22,6 ms |
+| Factur-X BASICWL | 2 | **0,20 ms** | **0,49 ms** | 0,94 ms | 1,17 ms | 9,4 ms | 19,3 ms |
+| Factur-X EN16931 | 8 | **0,25 ms** | **0,58 ms** | 1,33 ms | 1,72 ms | 18,6 ms | 30,1 ms |
+| Factur-X EXTENDED | 5 | **0,61 ms** | **1,14 ms** | 3,31 ms | 4,82 ms | 38,7 ms | 57,6 ms |
+| CDAR (cycle de vie) | 59 | **0,05 ms** | **0,07 ms** | 0,07 ms | 0,11 ms | 0,73 ms | 1,47 ms |
+
+Go : `schvalid/rules/fr`, une lecture (`rt.Parse`) puis les jeux du flux.
+Rust ne compile les jeux France que sur demande (`SCH_DIRS=france`) : pas mesuré.
+Point à reprendre : les règles BR-FR coûtent en Nim autant que le jeu
+principal (Go : 0,2 à 0,5 ms de plus pour le flux complet).
+
+
 ## Et à l'exécution, il faut un XPath ?
 
 Non : il n'y a **aucun moteur XPath** à l'exécution. La macro a déjà traduit
