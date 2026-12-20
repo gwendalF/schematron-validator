@@ -20,6 +20,7 @@
 ## correspond à rien est signalée (alerte de compilation), pas ignorée.
 ## Toutes les procs : `{.raises: [].}`.
 
+import std/strutils
 import rt
 
 type
@@ -51,6 +52,10 @@ const
     FonctionNative(nom: "u:mod97-0208", procNim: "verifMod97Be", params: @["chaine"], retour: "bool"),
     FonctionNative(nom: "u:abn", procNim: "verifAbn", params: @["chaine"], retour: "bool"),
     FonctionNative(nom: "u:checkSEOrgnr", procNim: "verifOrgnrSuedois", params: @["chaine"], retour: "bool"),
+    # récursive en XSLT (le générateur refuse la récursion) : voir sommePiva
+    FonctionNative(nom: "u:addPIVA", procNim: "sommePiva", params: @["chaine", "decimal"], retour: "decimal"),
+    # xsl:choose imbriqués en XSLT : voir verifMatriculeLux
+    FonctionNative(nom: "u:check-lux-0240", procNim: "verifMatriculeLux", params: @["chaine"], retour: "bool"),
   ]
 
 # --- Aides pour écrire une assertion native -----------------------------------
@@ -95,6 +100,46 @@ proc peppolCommonR049*(d: Doc, noms: Interner, c: Item): bool {.raises: [].} =
   v.len == 10 and verifOrgnrSuedois(v)
 
 # --- Fonctions XSLT natives -----------------------------------------------------
+
+proc sommePiva*(arg: string, pari: Dec): Dec {.raises: [].} =
+  ## u:addPIVA (partita IVA italienne), fonction RÉCURSIVE dans le
+  ## Schematron Peppol, que le générateur ne traduit donc pas. Même
+  ## définition, chiffre par chiffre : un chiffre sur deux est remplacé par
+  ## '0246813579'[chiffre] (le double ramené à un chiffre), puis on additionne.
+  ##   <variable name="tappo" select="if (not($arg castable as xs:integer)) then 0 else 1"/>
+  ##   … $mapper + u:addPIVA(substring($arg, 2), 1 - $pari)
+  # « castable as xs:integer » : signe facultatif puis chiffres (« 1.0 » ne l'est pas)
+  let t = arg.strip
+  var k = (if t.len > 0 and t[0] in {'+', '-'}: 1 else: 0)
+  if k >= t.len: return decimalDe(0)                          # tappo = 0 : fin
+  for j in k ..< t.len:
+    if t[j] notin {'0'..'9'}: return decimalDe(0)
+  let c = arg.strip[0]
+  if c notin {'0'..'9'}:
+    erreurXPath = true            # xs:integer('-') : erreur dynamique, comme Saxon
+    return decimalDe(0)
+  let chiffre = ord(c) - ord('0')
+  let valeur = (if pari == decimalDe(1): ord("0246813579"[chiffre]) - ord('0') else: chiffre)
+  decimalDe(valeur) + sommePiva(arg.strip[1 .. ^1], (if pari == decimalDe(0): decimalDe(1) else: decimalDe(0)))
+
+proc verifMatriculeLux*(val: string): bool {.raises: [].} =
+  ## u:check-lux-0240 (matricule luxembourgeois, 11 chiffres), écrite en
+  ## XSLT avec des xsl:choose imbriqués. Clé modulo 11 sur les 10 premiers
+  ## chiffres, poids 5 4 3 2 7 6 5 4 3 2 ; type 24 : deux clés possibles.
+  if val.len != 11: return false
+  for ch in val:
+    if ch notin {'0'..'9'}: return false
+  let d = proc (k: int): int = ord(val[k]) - ord('0')
+  let typecode = d(4) * 10 + d(5)
+  if typecode < 20 or typecode > 99: return false
+  const poids = [5, 4, 3, 2, 7, 6, 5, 4, 3, 2]
+  var somme = 0
+  for k in 0 .. 9: somme += d(k) * poids[k]
+  let reste = somme mod 11
+  let cle11 = (if reste == 0: 0 else: 11 - reste)
+  let cle12 = (if reste == 0: 1 elif reste == 1: 0 else: 12 - reste)
+  if typecode == 24: d(10) == cle11 or d(10) == cle12
+  else: d(10) == cle11
 
 {.push raises: [].}
 

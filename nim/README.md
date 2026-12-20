@@ -157,9 +157,8 @@ on dépasse la limite (2000) alors que la pile réelle reste sous 30 appels.
 
 ### Limites connues
 
-- Encore non traduit (voir `schcat nontraduites <jeu>`) : `for … return`,
-  `instance of`, regex dans une variable, quelques fonctions XSLT à
-  `xsl:choose` (`u:check-lux-0240`…), et les variables Peppol grecques.
+- Tout est traduit (étape 6) ; `schcat nontraduites <jeu>` reste la référence
+  si un nouveau Schematron introduit une construction inconnue.
 - `xs:date()` reste une chaîne `AAAA-MM-JJ` comparée lexicalement ;
   `number()` passe par `xs:decimal` (pas de notation scientifique).
 - Si le motif d'une règle n'est pas traduit, ses assertions sont listées comme
@@ -302,16 +301,23 @@ Même machine (VM 2 cœurs), mêmes protocoles que les benchmarks du dépôt :
 
 | | Nim | Go | Rust | Saxon-HE (SaxonC) |
 |---|---|---|---|---|
-| base-example, lecture seule | 75 µs | 84 µs | | |
+| base-example, lecture seule | 60 µs | 84 µs | | |
 | base-example, EN16931 (lecture + validation) | **0,34 ms** | 1,35 ms | | 3,6 ms |
-| base-example, Peppol | **0,29 ms** | 0,49 ms | | 2,9 ms |
-| corpus (29 factures), lecture seule | **3,7 ms** | | 7,4 ms | |
-| corpus, EN16931 | **13,5 ms** | | 15,4 ms | |
-| corpus, EN16931 + Peppol | 29,1 ms* | | 24,4 ms | |
+| base-example, Peppol | **0,26 ms** | 0,49 ms | | 2,9 ms |
+| corpus (29 factures), lecture seule | **3,2 ms** | | 7,4 ms | |
+| corpus, EN16931 | **14,9 ms** | | 15,4 ms | |
+| corpus, EN16931 + Peppol | 32,1 ms* | | 24,4 ms | |
 
 \* Nim lit chaque facture deux fois (chaque jeu a sa numérotation de noms).
-Couverture différente : Nim vérifie 97 % des assertions (les autres sont
-listées), Go et Rust toutes.
+Depuis l'étape 6, Nim vérifie lui aussi toutes les assertions (le corpus
+coûte un peu plus qu'à l'étape 5, où 3 % des règles étaient ignorées).
+
+Tests à l'étape 6 : tests unitaires OpenPEPPOL **766/766** ; différentiel
+Saxon sur 2 320 mutants : **0 verdict différent** pour EN16931 et Peppol,
+3 cas où Nim lève une erreur dynamique que Saxon ne lève pas (25 à l'étape 5) ;
+France : 241 comparaisons, 0 écart. Le contrôle IBAN de DE-R-020
+(`xs:decimal(« 30 chiffres ») mod 97`) se calcule chiffre par chiffre
+(`moduloChaine`), la mantisse 64 bits de `Dec` n'y suffisant pas.
 
 D'où venait la lenteur (profil callgrind), et ce qui a été fait :
 
@@ -327,6 +333,48 @@ D'où venait la lenteur (profil callgrind), et ce qui a été fait :
 - `not(normalize-space(x))` et `normalize-space(x) != ''` **sans construire la
   chaîne** : la règle Peppol `//*[not(*) and not(normalize-space())]` copiait
   deux fois les 3 Mo de la pièce jointe d'une facture (20 ms → 0,35 ms).
+
+## Étape 6 — 100 % des assertions traduites
+
+**8 151 / 8 151** assertions sur les 17 jeux (`./schcat`).
+
+Ajouté au traducteur : étapes-groupes `a/(b | c)/d` et `//(a | b)`, chemins
+terminés par un test (`cac:X/(cbc:Y = 'VAT')`, avec l'erreur dynamique de
+Saxon s'il y a plusieurs nœuds), `for … return`, `to`, `string-to-codepoints`,
+`codepoints-to-string`, `reverse`, `format-integer`, prédicats sur des
+séquences de valeurs (`$digits[$i + 1]`, `[last()]`,
+`tokenize(…)[starts-with(., '#')]` où « . » est une chaîne),
+`cast as xs:boolean`, `count()` d'une valeur.
+
+Deux fonctions sont écrites à la main dans **`src/natif.nim`**, exemples du
+mécanisme :
+
+- `u:addPIVA` (partita IVA italienne) est **récursive** en XSLT ; le générateur
+  refuse la récursion → `sommePiva`, même définition chiffre par chiffre ;
+- `u:check-lux-0240` (matricule luxembourgeois) est écrite avec des
+  `xsl:choose` imbriqués → `verifMatriculeLux`.
+
+```nim
+FonctionNative(nom: "u:addPIVA", procNim: "sommePiva", params: @["chaine", "decimal"], retour: "decimal"),
+
+proc sommePiva*(arg: string, pari: Dec): Dec {.raises: [].} =
+  ## … $mapper + u:addPIVA(substring($arg, 2), 1 - $pari)
+```
+
+Le code généré ne contient plus de `(block: …)` au milieu des expressions :
+les boucles sont des templates de `rt.nim` (`filtreSeq`, `pourChaque`,
+`quelque`, `chaque`) et les motifs de simples expressions
+(`nomDe(d, parentDe(d, n)) == Sym(4)`). C'est plus lisible, et surtout robuste
+une fois écrit en texte par `nim genere`, où `repr` coupait les lignes de
+façon invalide.
+
+Leçons de compilation (Factur-X EXTENDED, des `for` à 20 variables) :
+20 boucles imbriquées coûtaient 92 s *par règle* à Nim (analyse des
+destructeurs) ; une variable à valeur unique devient donc un simple `let`
+(`(let a = A; if present(a): … else: newSeq[T]())`), et la règle se compile
+en 4 s. Compilation complète à froid des 17 jeux : ~5 min (dont 67 s de gcc
+pour Factur-X EXTENDED seul) ; les autres jeux restent à quelques secondes
+côté Nim.
 
 ## Et à l'exécution, il faut un XPath ?
 
@@ -345,6 +393,6 @@ interprété.
 
 ## Étapes suivantes
 
-6. Moins d'allocations dans les chemins (itérateurs au lieu de `seq[Item]`),
-   une lecture unique pour plusieurs jeux, et les constructions restantes
-   (`for … return`, `string-to-codepoints()`…)
+7. Moins d'allocations dans les chemins (itérateurs au lieu de `seq[Item]`),
+   une lecture unique pour plusieurs jeux, et un temps de compilation réduit
+   pour Factur-X EXTENDED

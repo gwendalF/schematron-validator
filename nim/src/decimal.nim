@@ -181,3 +181,7 @@ func modulo*(a, b: Dec): Dec =
   a - b * divEntiere(a, b)
 
 func estEntier*(a: Dec): bool = a.ok and reduire(a).e == 0
+
+func reduireEntier*(a: Dec): int64 =
+  ## La valeur entière d'un décimal entier (appeler après estEntier).
+  reduire(a).m

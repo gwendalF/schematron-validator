@@ -42,6 +42,7 @@ type
     vars*: seq[Var]
     item*: NimNode              ## l'Item contexte courant
     itemSeq*: NimNode           ## @[item] précalculé (nil : à construire)
+    itemChaine*: NimNode        ## si « . » est une chaîne (prédicat sur des chaînes)
     avant*: seq[NimNode]        ## déclarations à émettre avant le code courant
     constantes*: seq[(string, NimNode)]   ## valeur (repr) -> nom de la const
     prefixeNoms*: string        ## préfixe des symboles générés (nom du jeu)
@@ -153,7 +154,7 @@ proc versChaine(c: Ctx, t: Tr): NimNode =
   of yNoeuds: newCall(ident"premiereChaine", c.d, t.code)
   of yDecimal, yBool: newCall(ident"versChaine", t.code)
   of yChaines: newCall(ident"premiere", t.code)
-  of yDecimaux: raise nonSupporte("séquence de nombres utilisée comme chaîne")
+  of yDecimaux: newCall(ident"versChaine", newCall(ident"unDec", t.code))
 
 proc versDec(c: Ctx, t: Tr): NimNode =
   case t.typ
@@ -161,7 +162,8 @@ proc versDec(c: Ctx, t: Tr): NimNode =
   of yNoeuds: newCall(ident"decDe", c.d, t.code)
   of yChaine: newCall(ident"decStrict", t.code)
   of yChaines: newCall(ident"decStrict", newCall(ident"premiere", t.code))
-  of yBool, yDecimaux: raise nonSupporte("conversion en nombre impossible")
+  of yDecimaux: newCall(ident"unDec", t.code)       # un seul nombre attendu
+  of yBool: raise nonSupporte("conversion en nombre impossible")
 
 proc versChaines(c: Ctx, t: Tr): NimNode =
   case t.typ
@@ -182,37 +184,40 @@ proc traduire*(c: var Ctx, e: Expr): Tr
 
 proc avecContexte(c: var Ctx, item: NimNode, e: Expr): Tr =
   ## Traduit e avec `item` comme nœud contexte (prédicats, f() en fin de chemin).
-  let (ancien, ancienSeq) = (c.item, c.itemSeq)
+  let (ancien, ancienSeq, ancienneChaine) = (c.item, c.itemSeq, c.itemChaine)
   c.item = item
   c.itemSeq = nil
+  c.itemChaine = nil
   try: result = c.traduire(e)
-  finally: (c.item = ancien; c.itemSeq = ancienSeq)
+  finally: (c.item = ancien; c.itemSeq = ancienSeq; c.itemChaine = ancienneChaine)
 
 proc filtrer(c: var Ctx, src: NimNode, predicats: seq[Expr]): NimNode =
   ## src[p1][p2]… : une boucle par prédicat. [k] numérique -> nieme().
   result = src
   for p in predicats:
+    if p.kind == eAppel and p.fonction == "last" and p.args.len == 0:
+      result = newCall(ident"derniere", result)
+      continue
     if p.kind == eNombre:
       let k = try: parseInt(p.texte) except ValueError: 0
       if k < 1: raise nonSupporte("prédicat numérique " & p.texte)
       result = newCall(ident"nieme", result, newLit(k))
       continue
     let x = genSym(nskForVar, "x")
-    let r = genSym(nskVar, "r")
     let t = c.avecContexte(x, p)
     if t.typ == yDecimal: raise nonSupporte("prédicat de position calculé")
-    let cond = c.versBool(t)
-    let source = result
-    result = quote do:
-      block:
-        var `r`: seq[Item]
-        for `x` in `source`:
-          if `cond`: `r`.add `x`
-        `r`
-    result = newPar(result)       # (block: …) : se relit correctement une fois écrit (repr)
+    result = newCall(ident"filtreSeq", result, x, ident"Item", c.versBool(t))
 
 proc etape(c: var Ctx, src: NimNode, e: Etape): NimNode =
   let d = c.d
+  if e.test == tGroupe:
+    # …/(a | b)/… : l'expression évaluée pour chaque nœud, résultats réunis
+    let x = genSym(nskForVar, "x")
+    let t = c.avecContexte(x, e.groupe)
+    result = newCall(ident"union", newCall(ident"pourChaque", src, x, ident"Item", versNoeuds(t)),
+                     prefix(nnkBracket.newTree(), "@"))
+    if e.predicats.len > 0: result = c.filtrer(result, e.predicats)
+    return
   result =
     case e.axe
     of axEnfant:
@@ -221,6 +226,7 @@ proc etape(c: var Ctx, src: NimNode, e: Etape): NimNode =
       of tTout, tNoeud: newCall(ident"enfantsTous", d, src)
       of tEspace: newCall(ident"enfantsEspace", d, c.it, src, c.idEspace(e.prefixe))
       of tTexte: raise nonSupporte("text() n'est pas supporté")
+      of tGroupe: src     # traité plus haut
     of axAttribut:
       case e.test
       of tNom: newCall(ident"attributsNom", d, src, c.symDuNom(e.prefixe, e.local, true))
@@ -540,7 +546,9 @@ proc appel(c: var Ctx, e: Expr): Tr =
   let d = c.d
   template chaineArg(k: int): NimNode = c.versChaine(c.traduire(e.arg(k)))
   template contexteOuArg(): NimNode =
-    (if e.args.len == 0: newCall(ident"chaineDe", d, c.itemCourant) else: chaineArg(0))
+    (if e.args.len == 0:
+       (if c.itemChaine.isNil: newCall(ident"chaineDe", d, c.itemCourant) else: c.itemChaine)
+     else: chaineArg(0))
   case e.fonction
   of "normalize-space":
     e.nbArgs([0, 1])
@@ -565,7 +573,14 @@ proc appel(c: var Ctx, e: Expr): Tr =
   of "count":
     e.nbArgs([1])
     let t = c.traduire(e.args[0])
-    if t.typ notin {yNoeuds, yDecimaux, yChaines}: raise nonSupporte("count() d'une valeur simple")
+    case t.typ
+    of yBool, yChaine:                         # une valeur : count = 1
+      return Tr(code: newLit(decimalDe(1)), typ: yDecimal)
+    of yDecimal:                               # absent = séquence vide
+      let v = newPar(t.code)
+      let un = quote do: (if `v`.ok: decimalDe(1) else: decimalDe(0))
+      return Tr(code: un, typ: yDecimal)
+    else: discard
     if t.simple.len > 0:
       return Tr(code: newCall(ident"compteChemin", d, t.depart, nnkBracket.newTree(t.simple)),
                 typ: yDecimal)
@@ -577,13 +592,9 @@ proc appel(c: var Ctx, e: Expr): Tr =
     of yNoeuds: Tr(code: newCall(ident"somme", d, t.code), typ: yDecimal)
     of yDecimaux: Tr(code: newCall(ident"somme", t.code), typ: yDecimal)
     of yChaines:
-      let (x, r, code) = (genSym(nskForVar, "x"), genSym(nskVar, "r"), t.code)
-      let nombres = quote do:
-        block:
-          var `r`: seq[Dec]
-          for `x` in `code`: `r`.add parseDec(`x`)
-          `r`
-      Tr(code: newCall(ident"somme", newPar(nombres)), typ: yDecimal)
+      let x = genSym(nskForVar, "x")
+      let nombres = newCall(ident"pourChaque", t.code, x, ident"Dec", newCall(ident"decStrict", x))
+      Tr(code: newCall(ident"somme", nombres), typ: yDecimal)
     else: raise nonSupporte("sum() d'une valeur simple")
   of "xs:decimal", "decimal":
     e.nbArgs([1])
@@ -594,7 +605,7 @@ proc appel(c: var Ctx, e: Expr): Tr =
   of "not", "boolean":
     e.nbArgs([1])
     let b = c.versBool(c.traduire(e.args[0]))
-    Tr(code: (if e.fonction == "not": prefix(b, "not") else: b), typ: yBool)
+    Tr(code: (if e.fonction == "not": prefix(newPar(b), "not") else: b), typ: yBool)
   of "true", "false":
     e.nbArgs([0])
     Tr(code: newLit(e.fonction == "true"), typ: yBool)
@@ -604,10 +615,10 @@ proc appel(c: var Ctx, e: Expr): Tr =
     var b: NimNode
     case t.typ
     of yNoeuds, yDecimaux, yChaines: b = infix(newCall(ident"len", t.code), ">", newLit(0))
-    of yDecimal: b = newDotExpr(t.code, ident"ok")
+    of yDecimal: b = newDotExpr(newPar(t.code), ident"ok")
     of yBool: b = t.code        # existence calculée (liste de codes, voir document())
     of yChaine: b = newLit(true)
-    Tr(code: (if e.fonction == "empty": prefix(b, "not") else: b), typ: yBool)
+    Tr(code: (if e.fonction == "empty": prefix(newPar(b), "not") else: b), typ: yBool)
   of "contains", "starts-with", "ends-with":
     e.nbArgs([2])
     let f = (case e.fonction
@@ -706,6 +717,30 @@ proc appel(c: var Ctx, e: Expr): Tr =
     # l'argument est vide (comme XPath), erreur dynamique si elle est invalide
     e.nbArgs([1])
     Tr(code: newCall(ident"datesDe", c.versChaines(c.traduire(e.args[0]))), typ: yChaines)
+  of "string-to-codepoints":
+    e.nbArgs([1])
+    Tr(code: newCall(ident"codesCaracteres", chaineArg(0)), typ: yDecimaux)
+  of "codepoints-to-string":
+    e.nbArgs([1])
+    let t = c.traduire(e.args[0])
+    let xs = (case t.typ
+              of yDecimaux: t.code
+              of yDecimal: prefix(nnkBracket.newTree(t.code), "@")
+              else: raise nonSupporte("codepoints-to-string() de ce type"))
+    Tr(code: newCall(ident"depuisCodes", xs), typ: yChaine)
+  of "reverse":
+    e.nbArgs([1])
+    let t = c.traduire(e.args[0])
+    if t.typ notin {yNoeuds, yDecimaux, yChaines}: return t     # une valeur : inchangée
+    if t.typ == yNoeuds: raise nonSupporte("reverse() de nœuds")
+    Tr(code: newCall(ident"renverse", t.code), typ: t.typ)
+  of "format-integer":
+    e.nbArgs([2])
+    let motif = e.args[1]
+    if motif.kind != eChaine or motif.texte.len == 0 or motif.texte.count('0') != motif.texte.len:
+      raise nonSupporte("format-integer() : seul le motif « 00…0 » est supporté")
+    Tr(code: newCall(ident"formatEntier", c.versDec(c.traduire(e.args[0])), newLit(motif.texte.len)),
+       typ: yChaine)
   of "min", "max":
     e.nbArgs([1])
     let t = c.traduire(e.args[0])
@@ -726,64 +761,97 @@ proc unifier(c: Ctx, a, b: Tr): (NimNode, NimNode, Typ) =
   if yBool in types: return (c.versBool(a), c.versBool(b), yBool)
   raise nonSupporte("if : branches de types incompatibles")
 
+type Liaison2 = object
+  ## Une variable de some/every/for : la séquence parcourue, la variable de
+  ## boucle, et la valeur XPath de la variable (x, ou @[x] pour un nœud).
+  source, x: NimNode
+  typ: Typ
+
+proc lierSeq(c: var Ctx, nom: string, t: Tr): Liaison2
+
+proc lier(c: var Ctx, nom: string, src: Expr): Liaison2 =
+  ## Traduit `$nom in src` et déclare la variable pour la suite.
+  c.lierSeq(nom, c.traduire(src))
+
+proc lierSeq(c: var Ctx, nom: string, t: Tr): Liaison2 =
+  result.x = genSym(nskForVar, identNim(nom))
+  var valeur = result.x
+  case t.typ
+  of yNoeuds:
+    (result.source, result.typ) = (t.code, yNoeuds)
+    valeur = prefix(nnkBracket.newTree(result.x), "@")    # un nœud = une séquence d'un
+  of yDecimaux: (result.source, result.typ) = (t.code, yDecimal)
+  of yChaines: (result.source, result.typ) = (t.code, yChaine)
+  of yDecimal:
+    let v = newPar(t.code)
+    result.source = quote do: (if `v`.ok: @[`v`] else: @[])   # absent = séquence vide
+    result.typ = yDecimal
+  of yChaine: (result.source, result.typ) = (prefix(nnkBracket.newTree(t.code), "@"), yChaine)
+  of yBool: (result.source, result.typ) = (prefix(nnkBracket.newTree(t.code), "@"), yBool)
+  c.vars.add Var(nom: nom, code: valeur, typ: result.typ)
+
 proc quantifiee(c: var Ctx, e: Expr): Tr =
-  ## some/every $v in E satisfies C : une boucle par variable, arrêt au
-  ## premier contre-exemple (every) ou au premier exemple (some).
-  type Boucle = object
-    x, source: NimNode        ## variable de boucle et séquence parcourue
-    v, valeur: NimNode        ## let v = valeur (la variable XPath)
-  let ok = genSym(nskVar, "ok")
-  let fin = genSym(nskLabel, "fin")
+  ## some/every $a in A, $b in B satisfies C
+  ##   -> quelque(A, a, quelque(B, b, C))   (chaque pour every)
+  ## templates de rt.nim : arrêt au premier exemple / contre-exemple.
   let nbVars = c.vars.len
-  var boucles: seq[Boucle]
+  var liaisons: seq[Liaison2]
+  for (nom, src) in e.liaisons: liaisons.add c.lier(nom, src)
+  var code = c.versBool(c.traduire(e.satisfait))
+  c.vars.setLen nbVars
+  let modele = ident(if e.chaque: "chaque" else: "quelque")
+  for k in countdown(liaisons.high, 0):
+    code = newCall(modele, liaisons[k].source, liaisons[k].x, code)
+  Tr(code: code, typ: yBool)
+
+proc pour(c: var Ctx, e: Expr): Tr =
+  ## for $a in A, $b in B return R, valeurs concaténées.
+  ## Une variable à valeur unique (xs:decimal(…), normalize-space(…)) ne
+  ## produit pas de boucle mais un simple `let` : les règles Factur-X EXTENDED
+  ## ont jusqu'à 20 variables, et 20 boucles imbriquées faisaient passer à
+  ## Nim plus d'une minute par règle (analyse des destructeurs).
+  ##   (let a = A; if present(a): (let b = B; …) else: newSeq[T]())
+  ## Les vraies séquences gardent une boucle : pourChaque(B, b, T, …).
+  let nbVars = c.vars.len
+  type Liaison3 = object
+    unique: bool
+    x, source: NimNode
+  var liaisons: seq[Liaison3]
   for (nom, src) in e.liaisons:
     let t = c.traduire(src)
-    var b = Boucle(x: genSym(nskForVar, "x"),
-                   v: genSym(nskLet, identNim(nom)))
-    b.valeur = b.x
-    var typVar: Typ
-    case t.typ
-    of yNoeuds:
-      (b.source, typVar) = (t.code, yNoeuds)
-      b.valeur = prefix(nnkBracket.newTree(b.x), "@")     # un nœud = une séquence d'un
-    of yDecimaux: (b.source, typVar) = (t.code, yDecimal)
-    of yChaines: (b.source, typVar) = (t.code, yChaine)
-    of yDecimal:
-      let v = t.code
-      b.source = quote do: (if `v`.ok: @[`v`] else: @[])  # absent = séquence vide
-      typVar = yDecimal
-    of yChaine: (b.source, typVar) = (prefix(nnkBracket.newTree(t.code), "@"), yChaine)
-    of yBool: raise nonSupporte("quantificateur sur un booléen")
-    boucles.add b
-    c.vars.add Var(nom: nom, code: b.v, typ: typVar)
-  let cond = c.versBool(c.traduire(e.satisfait))
-  c.vars.setLen nbVars
-  let initial = newLit(e.chaque)
-  var corps =
-    if e.chaque:
-      quote do:
-        if not `cond`:
-          `ok` = false
-          break `fin`
+    if t.typ in {yDecimal, yChaine, yBool}:
+      let x = genSym(nskLet, identNim(nom))
+      liaisons.add Liaison3(unique: true, x: x, source: t.code)
+      c.vars.add Var(nom: nom, code: x, typ: t.typ)
     else:
-      quote do:
-        if `cond`:
-          `ok` = true
-          break `fin`
-  for k in countdown(boucles.high, 0):       # emboîtement, de l'intérieur
-    let b = boucles[k]
-    let (x, source, v, valeur) = (b.x, b.source, b.v, b.valeur)
-    corps = quote do:
-      for `x` in `source`:
-        let `v` = `valeur`
-        `corps`
-  let code = quote do:
-    block:
-      var `ok` = `initial`
-      block `fin`:
-        `corps`
-      `ok`
-  Tr(code: newPar(code), typ: yBool)
+      let l = c.lierSeq(nom, t)          # déclare aussi la variable
+      liaisons.add Liaison3(unique: false, x: l.x, source: l.source)
+  let res = c.traduire(e.satisfait)
+  c.vars.setLen nbVars
+  let (typElt, typRes) =
+    case res.typ
+    of yDecimal, yDecimaux: (ident"Dec", yDecimaux)
+    of yChaine, yChaines: (ident"string", yChaines)
+    of yNoeuds: (ident"Item", yNoeuds)
+    of yBool: (ident"bool", yBool)
+  var code = newCall(ident"enSeq", res.code)
+  let vide = newCall(nnkBracketExpr.newTree(ident"newSeq", typElt))
+  for k in countdown(liaisons.high, 0):
+    let l = liaisons[k]
+    if l.unique:
+      let (x, source) = (l.x, l.source)
+      code = nnkStmtListExpr.newTree(
+        newLetStmt(x, source),
+        nnkIfExpr.newTree(nnkElifExpr.newTree(newCall(ident"present", x), code),
+                          nnkElseExpr.newTree(vide)))
+      code = newPar(code)
+    else:
+      code = newCall(ident"pourChaque", l.source, l.x, typElt, code)
+  case res.typ
+  of yNoeuds: code = newCall(ident"union", code, prefix(nnkBracket.newTree(), "@"))
+  of yBool: code = newCall(ident"ebvBooleens", code)
+  else: discard
+  Tr(code: code, typ: typRes)
 
 proc conversion(c: var Ctx, e: Expr): Tr =
   ## castable as / cast as : seuls quelques types atomiques.
@@ -793,13 +861,15 @@ proc conversion(c: var Ctx, e: Expr): Tr =
     let code =
       case e.versType
       of "xs:decimal", "xs:double", "xs:float":
-        newDotExpr(newCall(ident"parseDec", s), ident"ok")
+        newDotExpr(newPar(newCall(ident"parseDec", s)), ident"ok")
       of "xs:integer":
         newCall(ident"estEntier", newCall(ident"parseDec", s))
       of "xs:date":
         newCall(ident"dateValide", s)
       of "xs:string":
         newLit(true)
+      of "xs:boolean":
+        newCall(ident"contains", newLit(["true", "false", "1", "0"]), newCall(ident"sansBlancs", s))
       else:
         raise nonSupporte("castable as " & e.versType)
     return Tr(code: code, typ: yBool)
@@ -807,7 +877,21 @@ proc conversion(c: var Ctx, e: Expr): Tr =
   of "xs:decimal", "xs:double", "xs:float": Tr(code: c.versDec(t), typ: yDecimal)
   of "xs:integer": Tr(code: newCall(ident"tronque", c.versDec(t)), typ: yDecimal)
   of "xs:string": Tr(code: c.versChaine(t), typ: yChaine)
+  of "xs:boolean":
+    Tr(code: (if t.typ == yBool: t.code else: newCall(ident"versBooleen", c.versChaine(t))), typ: yBool)
   else: raise nonSupporte("cast as " & e.versType)
+
+func estPosition(c: Ctx, p: Expr): bool =
+  ## Un prédicat [p] est-il une position (nombre) plutôt qu'une condition ?
+  case p.kind
+  of eNombre: true
+  of eBinaire: p.op in ["+", "-", "*", "div", "mod", "idiv"]
+  of eVariable:
+    for k in countdown(c.vars.high, 0):
+      if c.vars[k].nom == p.texte: return c.vars[k].typ == yDecimal
+    false
+  of eAppel: p.fonction in ["count", "number", "round", "sum", "string-length", "xs:integer"]
+  else: false
 
 proc traduire*(c: var Ctx, e: Expr): Tr =
   case e.kind
@@ -823,56 +907,58 @@ proc traduire*(c: var Ctx, e: Expr): Tr =
         return Tr(code: c.vars[k].code, typ: c.vars[k].typ)
     raise nonSupporte("variable inconnue $" & e.texte)
   of eContexte:
+    if not c.itemChaine.isNil: return Tr(code: c.itemChaine, typ: yChaine)
     Tr(code: prefix(nnkBracket.newTree(c.itemCourant), "@"), typ: yNoeuds)
   of eChemin:
     c.chemin(e)
   of eFiltre:
     let b = c.traduire(e.base)
     if b.typ in {yChaines, yDecimaux}:
-      # (…)[1] sur des valeurs : seuls les prédicats de position ont un sens ici
+      # prédicats sur des valeurs : position ([1], [$i + 1], [last()]) ou,
+      # sur des chaînes, condition où « . » est la chaîne ([starts-with(., '#')])
       var code = b.code
       for p in e.filtres:
-        if p.kind != eNombre: raise nonSupporte("prédicat sur une séquence de valeurs")
-        let k = try: parseInt(p.texte) except ValueError: 0
-        code = newCall(ident"nieme", code, newLit(k))
+        if p.kind == eAppel and p.fonction == "last" and p.args.len == 0:
+          code = newCall(ident"derniere", code)
+          continue
+        if p.kind == eNombre:
+          let k = try: parseInt(p.texte) except ValueError: 0
+          code = newCall(ident"nieme", code, newLit(k))
+          continue
+        if c.estPosition(p):
+          code = newCall(ident"nieme", code, c.versDec(c.traduire(p)))
+        elif b.typ == yChaines:
+          let x = genSym(nskForVar, "s")
+          let sauve = (c.item, c.itemSeq, c.itemChaine)
+          c.item = nil
+          c.itemSeq = nil
+          c.itemChaine = x
+          var cond: NimNode
+          try: cond = c.versBool(c.traduire(p))
+          finally: (c.item = sauve[0]; c.itemSeq = sauve[1]; c.itemChaine = sauve[2])
+          code = newCall(ident"filtreSeq", code, x, ident"string", cond)
+        else:
+          raise nonSupporte("prédicat booléen sur des nombres")
       return Tr(code: code, typ: b.typ)
     Tr(code: c.filtrer(versNoeuds(b), e.filtres), typ: yNoeuds)
   of eMap:
     # source/f(…) ou source/(a|b) : appel évalué pour chaque nœud de source
     let src = versNoeuds(c.traduire(e.source))
     let x = genSym(nskForVar, "x")
-    let r = genSym(nskVar, "r")
     let t = c.avecContexte(x, e.appel)
     let v = t.code
     let (typElt, typRes) =
       case t.typ
-      of yDecimal: (ident"Dec", yDecimaux)
-      of yChaine: (ident"string", yChaines)
+      of yDecimal, yDecimaux: (ident"Dec", yDecimaux)
+      of yChaine, yChaines: (ident"string", yChaines)
       of yNoeuds: (ident"Item", yNoeuds)
-      else: raise nonSupporte("chemin/f() : type de résultat non supporté")
-    var code: NimNode
-    if t.typ == yNoeuds:
-      code = quote do:
-        block:
-          var `r`: seq[`typElt`]
-          for `x` in `src`: `r`.add `v`
-          union(`r`, @[])
-    elif t.typ == yDecimal:
-      # xs:decimal(()) est une séquence vide : rien à ajouter (et non « absent »)
-      code = quote do:
-        block:
-          var `r`: seq[`typElt`]
-          for `x` in `src`:
-            let valeur = `v`
-            if valeur.ok: `r`.add valeur
-          `r`
-    else:
-      code = quote do:
-        block:
-          var `r`: seq[`typElt`]
-          for `x` in `src`: `r`.add `v`
-          `r`
-    Tr(code: newPar(code), typ: typRes)
+      of yBool: (ident"bool", yBool)
+    var code = newCall(ident"pourChaque", src, x, typElt, v)
+    case t.typ
+    of yNoeuds: code = newCall(ident"union", code, prefix(nnkBracket.newTree(), "@"))
+    of yBool: code = newCall(ident"ebvBooleens", code)   # cac:X/(cbc:Y = 'Z')
+    else: discard
+    Tr(code: code, typ: typRes)
   of eSequence:
     if e.elements.len == 0:
       return Tr(code: newCall(nnkBracketExpr.newTree(ident"newSeq", ident"Item")), typ: yNoeuds)
@@ -908,12 +994,14 @@ proc traduire*(c: var Ctx, e: Expr): Tr =
     raise nonSupporte("séquence de types mélangés")
   of eQuantifie:
     c.quantifiee(e)
+  of ePour:
+    c.pour(e)
   of eConversion:
     c.conversion(e)
   of eAppel:
     c.appel(e)
   of eNegation:
-    Tr(code: prefix(c.versDec(c.traduire(e.operande)), "-"), typ: yDecimal)
+    Tr(code: prefix(newPar(c.versDec(c.traduire(e.operande))), "-"), typ: yDecimal)
   of eSi:
     let cond = c.versBool(c.traduire(e.condition))
     let (a, b, t) = c.unifier(c.traduire(e.alors), c.traduire(e.sinon))
@@ -924,14 +1012,25 @@ proc traduire*(c: var Ctx, e: Expr): Tr =
     of "or", "and":
       let a = c.versBool(c.traduire(e.gauche))
       let b = c.versBool(c.traduire(e.droite))
-      Tr(code: infix(a, e.op, b), typ: yBool)
+      Tr(code: newCall(ident(if e.op == "and": "et" else: "ou"), a, b), typ: yBool)
     of "=", "!=", "<", "<=", ">", ">=":
       Tr(code: c.comparaison(e.op, c.traduire(e.gauche), c.traduire(e.droite)), typ: yBool)
     of "+", "-", "*", "div":
       let a = c.versDec(c.traduire(e.gauche))
       let b = c.versDec(c.traduire(e.droite))
       Tr(code: infix(a, (if e.op == "div": "/" else: e.op), b), typ: yDecimal)
+    of "to":
+      let a = c.versDec(c.traduire(e.gauche))
+      let b = c.versDec(c.traduire(e.droite))
+      Tr(code: newCall(ident"intervalleDec", a, b), typ: yDecimaux)
     of "mod", "idiv":
+      if e.op == "mod" and e.gauche.kind == eAppel and e.gauche.fonction in ["xs:integer", "xs:decimal"] and
+         e.gauche.args.len == 1:
+        # xs:integer(« 30 chiffres ») mod 97 (contrôle d'IBAN) : sans passer
+        # par un Dec, dont la mantisse de 64 bits déborderait
+        let s = c.versChaine(c.traduire(e.gauche.args[0]))
+        return Tr(code: newCall(ident"moduloChaine", s, c.versDec(c.traduire(e.droite)),
+                                newLit(e.gauche.fonction == "xs:integer")), typ: yDecimal)
       let a = c.versDec(c.traduire(e.gauche))
       let b = c.versDec(c.traduire(e.droite))
       Tr(code: newCall(ident(if e.op == "mod": "modulo" else: "divEntiere"), a, b), typ: yDecimal)
@@ -944,32 +1043,44 @@ proc traduire*(c: var Ctx, e: Expr): Tr =
 
 # --- Motifs de règle (attribut context) -------------------------------------
 
+proc testEtape(c: var Ctx, n: NimNode, e: Etape): NimNode
+
+proc testGroupe(c: var Ctx, n: NimNode, g: Expr): NimNode =
+  ## Étape « (a | b) » dans un motif : n correspond à l'une des alternatives,
+  ## chacune une seule étape enfant.
+  if g.kind == eBinaire and g.op == "|":
+    return newCall(ident"ou", c.testGroupe(n, g.gauche), c.testGroupe(n, g.droite))
+  if g.kind == eChemin and not g.absolu and g.depart.isNil and g.etapes.len == 1:
+    return c.testEtape(n, g.etapes[0])
+  raise nonSupporte("motif : groupe trop complexe")
+
 proc testEtape(c: var Ctx, n: NimNode, e: Etape): NimNode =
   ## Le nœud d'indice n satisfait-il le test et les prédicats de l'étape ?
   if e.axe notin {axEnfant}: raise nonSupporte("motif : axe non supporté")
-  let nom = newDotExpr(nnkBracketExpr.newTree(newDotExpr(c.d, ident"noeuds"), n), ident"nom")
+  let nom = newCall(ident"nomDe", c.d, n)        # SymAucun si n = Aucun
   result =
     case e.test
     of tNom: infix(nom, "==", c.symDuNom(e.prefixe, e.local, false))
-    of tTout, tNoeud: newLit(true)
+    of tTout, tNoeud: infix(n, "!=", ident"Aucun")
     of tEspace: infix(newCall(ident"espace", c.it, nom), "==", c.idEspace(e.prefixe))
     of tTexte: raise nonSupporte("motif text()")
+    of tGroupe: newPar(c.testGroupe(n, e.groupe))
   for p in e.predicats:
     if p.kind == eNombre: raise nonSupporte("motif avec prédicat de position")
     let t = c.avecContexte(newCall(ident"itemDe", n), p)
-    result = infix(result, "and", c.versBool(t))
+    result = newCall(ident"et", result, c.versBool(t))
 
 proc motif*(c: var Ctx, n: NimNode, e: Expr): NimNode =
   ## Expression booléenne : l'élément n correspond-il au motif XSLT e ?
   ## On lit les étapes de droite à gauche, en remontant les parents.
   if e.kind == eBinaire and e.op == "|":
-    return infix(c.motif(n, e.gauche), "or", c.motif(n, e.droite))
+    return newCall(ident"ou", c.motif(n, e.gauche), c.motif(n, e.droite))
   if e.kind == eFiltre:
     # (a | b)[prédicat] : le motif de base, puis les prédicats sur n
     var r = c.motif(n, e.base)
     for p in e.filtres:
       if p.kind == eNombre: raise nonSupporte("motif avec prédicat de position")
-      r = infix(r, "and", c.versBool(c.avecContexte(newCall(ident"itemDe", n), p)))
+      r = newCall(ident"et", r, c.versBool(c.avecContexte(newCall(ident"itemDe", n), p)))
     return r
   if e.kind != eChemin or (e.depart != nil and e.absolu):
     raise nonSupporte("motif de règle non supporté")
@@ -981,34 +1092,20 @@ proc motif*(c: var Ctx, n: NimNode, e: Expr): NimNode =
   if etapes.len == 0: raise nonSupporte("motif vide")
   for et in etapes:
     if et.axe == axDescendant: raise nonSupporte("motif avec // au milieu")
-  let x = genSym(nskVar, "x")
-  let ok = genSym(nskVar, "ok")
+  # une simple expression : x0 = n, x1 = parentDe(d, n), x2 = parentDe(d, x1)…
+  # (et() s'arrête au premier test faux ; nomDe(d, Aucun) ne correspond à rien)
   let d = c.d
-  var corps = newStmtList(quote do:
-    var `x` = `n`
-    var `ok` = true)
-  for k in countdown(etapes.high, 0):
-    if k < etapes.high:
-      corps.add quote do:
-        if `ok`:
-          `x` = `d`.noeuds[`x`].parent
-          `ok` = `x` != Aucun
-    let t = c.testEtape(x, etapes[k])
-    corps.add quote do:
-      `ok` = `ok` and `t`
+  var x = n
+  var cond = c.testEtape(x, etapes[^1])
+  for k in countdown(etapes.high - 1, 0):
+    x = newCall(ident"parentDe", d, x)
+    cond = newCall(ident"et", cond, c.testEtape(x, etapes[k]))
   if absolu:
-    corps.add quote do:
-      `ok` = `ok` and `d`.noeuds[`x`].parent == Aucun
+    cond = newCall(ident"et", cond, infix(newCall(ident"parentDe", d, x), "==", ident"Aucun"))
   if e.depart != nil:
     # (a | b)/c : le parent de l'étape la plus haute doit correspondre à (a | b)
-    let p = genSym(nskLet, "p")
-    let sousMotif = c.motif(p, e.depart)
-    corps.add quote do:
-      if `ok`:
-        let `p` = `d`.noeuds[`x`].parent
-        `ok` = `p` != Aucun and `sousMotif`
-  corps.add ok
-  newPar(newBlockStmt(corps))     # parenthèses : voir filtrer()
+    cond = newCall(ident"et", cond, c.motif(newCall(ident"parentDe", d, x), e.depart))
+  cond
 
 proc clesMotif*(c: var Ctx, e: Expr): (bool, seq[int32]) =
   ## Les Sym que peut avoir un élément qui correspond au motif e (dernière
