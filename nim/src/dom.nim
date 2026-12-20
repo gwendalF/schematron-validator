@@ -18,6 +18,7 @@ type
 
   Noeud* = object
     nom*: Sym
+    brut*: Sym                   ## nom tel qu'écrit (« cbc:ID »), pour name()
     parent*, premierEnfant*, dernierEnfant*, frereSuivant*: Idx   ## -1 = aucun
     attrsDebut*, attrsFin*: int32
     texte*: Plage                ## texte direct (concaténé) de l'élément
@@ -111,7 +112,7 @@ proc ouvrir(l: var Lecteur, brut: string, noms: var Interner): string =
   if parent == Aucun and l.doc.noeuds.len > 0:
     return "plusieurs éléments racine"
   let n = l.doc.noeuds.len.int32
-  var noeud = Noeud(nom: noms.intern(clark(uri, local)), parent: parent,
+  var noeud = Noeud(nom: noms.intern(clark(uri, local)), brut: noms.intern(brut), parent: parent,
                     premierEnfant: Aucun, dernierEnfant: Aucun, frereSuivant: Aucun,
                     attrsDebut: l.doc.attrs.len.int32)
   for a in l.attrsBruts:

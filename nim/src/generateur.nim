@@ -13,27 +13,19 @@
 ##     else: -1
 
 import std/[macros, strutils]
-import modele, interning, xpath, traducteur, rt
-export modele, interning, rt
-
-type
-  RegleInfo* = object
-    ## Une assertion « à plat », avec le contexte de sa règle.
-    id*, flag*, context*, test*, message*: string
-    genre*: Genre
+import std/os
+import modele, interning, xpath, traducteur, rt, natif
+export modele, interning, rt, natif
 
 func aPlat(s: Schematron): seq[RegleInfo] =
   for r in s.regles:
     for a in r.asserts:
       result.add RegleInfo(id: a.id, flag: a.flag, context: r.context,
-                           test: a.test, message: a.message, genre: a.genre)
+                           test: a.test, message: a.message, genre: $a.genre)
 
-macro catalogueSchematron*(nom: untyped, chemin: static string): untyped =
-  ## `nom` est un identifiant (pas une chaîne) : il sert de préfixe aux
-  ## symboles générés.
-  let infos = aPlat(lireSchematron(staticRead(chemin), chemin))
-
-  # Les noms des symboles générés, construits à partir de `nom`.
+proc genererCatalogue(nom: NimNode, s: Schematron): NimNode =
+  ## const <nom>Regles et proc <nom>Chercher (voir catalogueSchematron).
+  let infos = aPlat(s)
   let nomRegles = ident($nom & "Regles")
   let nomChercher = ident($nom & "Chercher")
   let paramId = ident("id")
@@ -60,6 +52,10 @@ macro catalogueSchematron*(nom: untyped, chemin: static string): untyped =
       ## Indice de l'assertion dans le catalogue, ou -1.
       `leCase`
 
+macro catalogueSchematron*(nom: untyped, chemin: static string): untyped =
+  ## `nom` est un identifiant (pas une chaîne) : il sert de préfixe aux
+  ## symboles générés.
+  result = genererCatalogue(nom, lireSchematron(staticRead(chemin), chemin))
   when defined(voirGenere):
     echo result.repr               # nim c -d:voirGenere … pour voir l'AST
 
@@ -158,12 +154,20 @@ macro validateurSchematron*(nom: untyped, chemin: static string): untyped =
   ## procs qu'une énorme), et une boucle unique sur les éléments du document.
   let s = lireSchematron(staticRead(chemin), chemin)
   let (d, noms, g, n, erreurs) = (ident"d", ident"noms", ident"g", ident"n", ident"erreurs")
-  var c = Ctx(ns: s.ns, noms: nomsCites(s), d: d, it: noms)
+  var c = Ctx(ns: s.ns, noms: nomsCites(s), d: d, it: noms, prefixeNoms: $nom,
+              fonctions: s.fonctions, racineSch: chemin.parentDir)
   for l in s.ns:
     if l.uri notin c.uris: c.uris.add l.uri
 
   var nonTraduites: seq[(string, string)]
   var nbAssertions = 0
+  var nbNatives = 0
+  var utilises: seq[string]          # entrées de natif.nim effectivement utilisées
+  template emettreAvant() =
+    ## constantes et procs de fonctions XSLT créées pendant la traduction :
+    ## elles doivent précéder le code qui les utilise
+    for x in c.avant: result.add x
+    c.avant.setLen 0
   let tGlob = ident($nom & "Globales")
   result = newStmtList()
 
@@ -182,6 +186,7 @@ macro validateurSchematron*(nom: untyped, chemin: static string): untyped =
       # une petite proc par variable plutôt qu'une énorme fonction de validation
       let nomCalcul = ident($nom & "Globale" & $k)
       let (code, typ) = (t.code, nimType(t.typ))
+      emettreAvant()
       procsGlobales.add quote do:
         proc `nomCalcul`(`d`: Doc, `noms`: Interner, `g`: `tGlob`): `typ` {.raises: [].} =
           let `c0` = docItem()
@@ -211,7 +216,13 @@ macro validateurSchematron*(nom: untyped, chemin: static string): untyped =
     c.itemSeq = cs
     var condMotif: NimNode
     try:
-      condMotif = c.motif(n, analyserXPath(r.context))
+      condMotif = nil
+      for m in MotifsNatifs:
+        if m.jeu in [$nom, "*"] and m.contexte == r.context:
+          condMotif = newCall(ident(m.procNim), d, noms, n)      # écrit à la main
+          utilises.add "motif " & r.context
+      if condMotif.isNil:
+        condMotif = c.motif(n, analyserXPath(r.context))
     except NonSupporte as e:
       for a in r.asserts: nonTraduites.add (a.id, "contexte « " & r.context & " » : " & e.msg)
       continue
@@ -242,7 +253,14 @@ macro validateurSchematron*(nom: untyped, chemin: static string): untyped =
     var tests: seq[NimNode]
     for a in r.asserts:
       try:
-        var cond = c.versBoolPublic(c.traduire(analyserXPath(a.test)))
+        var cond: NimNode = nil
+        for m in AssertionsNatives:
+          if m.jeu in [$nom, "*"] and m.id == a.id:
+            cond = newCall(ident(m.procNim), d, noms, cr)          # écrite à la main
+            utilises.add "assertion " & a.id
+            inc nbNatives
+        if cond.isNil:
+          cond = c.versBoolPublic(c.traduire(analyserXPath(a.test)))
         if a.genre == gAssert: cond = prefix(newPar(cond), "not")
         let k = infos.len
         infos.add InfoAssertion(id: a.id, flag: a.flag, message: a.message)
@@ -261,11 +279,13 @@ macro validateurSchematron*(nom: untyped, chemin: static string): untyped =
         var corpsMorceau = newStmtList()
         for t in tests[m * TailleMorceau ..< min(tests.len, (m + 1) * TailleMorceau)]:
           corpsMorceau.add t
+        emettreAvant()
         result.add newProc(nomMorceau, params, corpsMorceau,
                            pragmas = nnkPragma.newTree(nnkExprColonExpr.newTree(
                              ident"raises", nnkBracket.newTree())))
         corps.add newCall(nomMorceau, args)
         inc m
+    emettreAvant()
     result.add newProc(nomProc, params[0 .. 5], corps,
                        pragmas = nnkPragma.newTree(nnkExprColonExpr.newTree(
                          ident"raises", nnkBracket.newTree())))
@@ -312,9 +332,23 @@ macro validateurSchematron*(nom: untyped, chemin: static string): untyped =
     const `nomNT`*: seq[(string, string)] = `litNT`
     const `nomNb`* = `nbAssertions`
     proc `nomInterner`*(): Interner {.raises: [].} = initInterner(`nomNoms`, `nomUris`)
+  result.add genererCatalogue(nom, s)
+  let (nomJeu, nomTexte, nomRegles, nomChercher) = (ident($nom & "Jeu"), $nom,
+    ident($nom & "Regles"), ident($nom & "Chercher"))
+  result.add quote do:
+    let `nomJeu`* = Jeu(nom: `nomTexte`, fichier: `chemin`, valider: `nomValider`,
+                        interner: `nomInterner`, regles: `nomRegles`, chercher: `nomChercher`,
+                        nonTraduites: `nomNT`, nbAssertions: `nomNb`)
 
   hint($nom & " : " & $(nbAssertions - nonTraduites.len) & "/" & $nbAssertions &
-       " assertions traduites")
+       " assertions traduites, dont " & $nbNatives & " natives")
+  # une entrée de natif.nim propre à ce jeu mais qui ne sert à rien : erreur de nom ?
+  for m in AssertionsNatives:
+    if m.jeu == $nom and ("assertion " & m.id) notin utilises:
+      warning("natif.nim : assertion " & m.id & " introuvable dans " & $nom)
+  for m in MotifsNatifs:
+    if m.jeu == $nom and ("motif " & m.contexte) notin utilises:
+      warning("natif.nim : contexte « " & m.contexte & " » introuvable dans " & $nom)
   if defined(detailNonTraduites):
     for (id, raison) in nonTraduites: warning(id & " : " & raison)
   if defined(voirGenere):

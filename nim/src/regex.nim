@@ -209,3 +209,39 @@ proc correspond*(re: Regex, s: string): bool {.raises: [].} =
     if essayer(re, re.racine, s, debut, proc (p: int): bool {.raises: [].} = true):
       return true
   false
+
+proc finDeCorrespondance*(re: Regex, s: string, debut: int): int {.raises: [].} =
+  ## Fin de la première correspondance (gloutonne) qui commence en `debut`,
+  ## ou -1. Sert à tokenize() et replace().
+  var fin = -1
+  if essayer(re, re.racine, s, debut, proc (p: int): bool {.raises: [].} = (fin = p; true)):
+    fin
+  else:
+    -1
+
+proc decouperRegex*(re: Regex, s: string): seq[string] {.raises: [].} =
+  ## tokenize(s, motif)
+  if s.len == 0: return
+  var debut = 0
+  var i = 0
+  while i <= s.len:
+    let f = finDeCorrespondance(re, s, i)
+    if f > i:
+      result.add s[debut ..< i]
+      debut = f
+      i = f
+    else:
+      inc i
+  result.add s[debut .. ^1]
+
+proc remplacerRegex*(re: Regex, s, par: string): string {.raises: [].} =
+  ## replace(s, motif, remplacement) ; remplacement littéral (sans $1).
+  var i = 0
+  while i < s.len:
+    let f = finDeCorrespondance(re, s, i)
+    if f > i:
+      result.add par
+      i = f
+    else:
+      result.add s[i]
+      inc i

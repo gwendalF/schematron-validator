@@ -162,3 +162,19 @@ func `<`*(a, b: Dec): bool = a.ok and b.ok and cmpDec(a, b) < 0
 func `<=`*(a, b: Dec): bool = a.ok and b.ok and cmpDec(a, b) <= 0
 
 func estNul*(a: Dec): bool = a.ok and a.m == 0
+
+func absolu*(a: Dec): Dec =
+  if not a.ok: Absent elif a.m < 0: -a else: a
+
+func tronque*(a: Dec): Dec =
+  ## Partie entière, vers zéro.
+  if not a.ok or a.e == 0: a else: decimalDe(a.m div puissance10(a.e))
+
+func divEntiere*(a, b: Dec): Dec = tronque(a / b)       ## idiv
+
+func modulo*(a, b: Dec): Dec =
+  ## mod XPath : a - b * (a idiv b), du signe de a.
+  if not (a.ok and b.ok) or b.m == 0: return Absent
+  a - b * divEntiere(a, b)
+
+func estEntier*(a: Dec): bool = a.ok and reduire(a).e == 0

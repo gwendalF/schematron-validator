@@ -56,3 +56,24 @@ suite "jeux réels, sur les factures officielles":
           if e.flag == "fatal": fautes.add nomF & " : " & e.id & " " & e.chemin
       for x in fautes[0 ..< min(15, fautes.len)]: echo "      ", x
       check fautes.len == 0
+
+suite "assertion native (natif.nim)":
+  proc facture(numero: string): string =
+    """<Invoice xmlns="urn:oasis:names:specification:ubl:schema:xsd:Invoice-2"
+         xmlns:cbc="urn:oasis:names:specification:ubl:schema:xsd:CommonBasicComponents-2">
+       <cbc:EndpointID schemeID="0007">""" & numero & "</cbc:EndpointID></Invoice>"
+
+  proc ids049(xml: string): int =
+    var noms = peppolInterner()
+    let c = chargerDoc(xml, noms)
+    doAssert c.ok, c.erreur
+    for e in peppolValider(c.doc, noms):
+      if e.id == "PEPPOL-COMMON-R049": inc result
+
+  test "PEPPOL-COMMON-R049 : clé de Luhn écrite à la main":
+    check (peppolNonTraduites.len > 0)            # le jeu n'est pas complet…
+    for (id, _) in peppolNonTraduites:
+      check id != "PEPPOL-COMMON-R049"           # …mais R049 est couverte
+    check ids049(facture("5560360793")) == 0      # numéro valide
+    check ids049(facture("5560360794")) == 1      # mauvaise clé
+    check ids049(facture("55603607")) == 1        # mauvaise longueur

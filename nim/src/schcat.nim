@@ -13,42 +13,20 @@
 ## `{.raises: [].}` sur `principal`.
 
 import std/[os, strutils, monotimes, times, algorithm]
-import generateur, dom
+import ../jeux/tous
 
-catalogueSchematron(test, "../../schematron/test_peppol.sch")
-catalogueSchematron(peppol, "../../schematron/peppol_en16931_ubl.sch")
-catalogueSchematron(en16931, "../../schematron/en16931_ubl.sch")
-validateurSchematron(test, "../../schematron/test_peppol.sch")
-validateurSchematron(peppol, "../../schematron/peppol_en16931_ubl.sch")
-validateurSchematron(en16931, "../../schematron/en16931_ubl.sch")
+let jeux = tousLesJeux()
 
-type Jeu = object
-  nom: string
-  regles: seq[RegleInfo]
-  chercher: proc (id: string): int {.nimcall, raises: [].}
-  interner: proc (): Interner {.nimcall, raises: [].}
-  valider: proc (d: Doc, noms: Interner): seq[Erreur] {.nimcall, raises: [].}
-  nonTraduites: seq[(string, string)]
-  nbAssertions: int
-
-let jeux = [
-  Jeu(nom: "test_peppol", regles: testRegles, chercher: testChercher, interner: testInterner,
-      valider: testValider, nonTraduites: testNonTraduites, nbAssertions: testNbAssertions),
-  Jeu(nom: "peppol_en16931_ubl", regles: peppolRegles, chercher: peppolChercher, interner: peppolInterner,
-      valider: peppolValider, nonTraduites: peppolNonTraduites, nbAssertions: peppolNbAssertions),
-  Jeu(nom: "en16931_ubl", regles: en16931Regles, chercher: en16931Chercher, interner: en16931Interner,
-      valider: en16931Valider, nonTraduites: en16931NonTraduites, nbAssertions: en16931NbAssertions),
-]
+proc trouverJeu(nom: string): int =
+  result = -1
+  for i, j in jeux:
+    if j.nom == nom: result = i
 
 proc ecrire(s: string) {.raises: [].} =
   ## `echo` peut lever IOError (sortie fermée) : on l'ignore volontairement.
   try: stdout.writeLine(s)
   except IOError: discard
 
-proc trouverJeu(nom: string): int =
-  result = -1
-  for i, j in jeux:
-    if j.nom == nom: result = i
 
 proc commandeDoc(args: seq[string]): int {.raises: [].} =
   ## schcat doc <jeu> <fichier.xml> [passes]
@@ -157,12 +135,10 @@ proc principal(args: seq[string]): int {.raises: [].} =
     return 0
   if args.len == 0:
     for j in jeux:
-      ecrire(alignLeft(j.nom, 22) & align($j.regles.len, 4) & " assertions, " &
-             align($(j.nbAssertions - j.nonTraduites.len), 4) & " traduites")
+      ecrire(alignLeft(j.nom, 18) & align($j.nbAssertions, 5) & " assertions, " &
+             align($(j.nbAssertions - j.nonTraduites.len), 5) & " traduites")
     return 0
-  var trouve = -1
-  for i, j in jeux:
-    if j.nom == args[0]: trouve = i
+  let trouve = trouverJeu(args[0])
   if trouve < 0:
     ecrire("jeu inconnu : " & args[0])
     return 2
@@ -176,7 +152,7 @@ proc principal(args: seq[string]): int {.raises: [].} =
     ecrire("assertion inconnue : " & args[1])
     return 1
   let r = j.regles[i]
-  ecrire("id      : " & r.id & " (" & $r.genre & ", " & r.flag & ")")
+  ecrire("id      : " & r.id & " (" & r.genre & ", " & r.flag & ")")
   ecrire("contexte: " & r.context)
   ecrire("test    : " & r.test)
   ecrire("message : " & r.message)

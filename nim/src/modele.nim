@@ -29,11 +29,23 @@ type
   Liaison* = object
     prefixe*, uri*: string
 
+  ParamFonction* = object
+    nom*, typ*: string         ## typ : attribut as (« xs:string? »…), peut être vide
+
+  FonctionXsl* = object
+    ## <xsl:function> : des paramètres, des variables, un <xsl:sequence>.
+    nom*, typ*: string
+    params*: seq[ParamFonction]
+    variables*: seq[Variable]
+    corps*: string             ## select du <xsl:sequence>
+    complexe*: bool            ## autre chose (xsl:choose, xsl:if…) : à écrire à la main
+
   Schematron* = object
     ns*: seq[Liaison]          ## les <ns prefix="cbc" uri="…"/>
     lets*: seq[Variable]       ## variables globales (schéma et patterns)
     nbMotifs*: int
     regles*: seq[Regle]
+    fonctions*: seq[FonctionXsl]
 
 func nomLocal(nom: string): string =
   ## `sch:assert` -> `assert` : les fichiers utilisent ou non un préfixe.
@@ -57,6 +69,7 @@ proc lireSchematron*(xml, nomFichier: string): Schematron {.raises: [ValueError]
   var cur: Assertion
   var dansAssertion = false
   var dansRegle = false
+  var dansFonction = false
   var elemCourant = ""         # élément dont on lit les attributs
   var profondeur = 0           # sous-éléments (<value-of>, <name>…) dans le message
   while true:
@@ -70,8 +83,17 @@ proc lireSchematron*(xml, nomFichier: string): Schematron {.raises: [ValueError]
       elemCourant = nom
       if dansAssertion:
         inc profondeur
+      elif dansFonction:
+        case nom
+        of "param": result.fonctions[^1].params.add ParamFonction()
+        of "variable": result.fonctions[^1].variables.add Variable()
+        of "sequence": discard
+        else: result.fonctions[^1].complexe = true
       else:
         case nom
+        of "function":
+          result.fonctions.add FonctionXsl()
+          dansFonction = true
         of "pattern": inc result.nbMotifs
         of "rule":
           result.regles.add Regle(motif: max(0, result.nbMotifs - 1))
@@ -88,7 +110,21 @@ proc lireSchematron*(xml, nomFichier: string): Schematron {.raises: [ValueError]
         else: discard
     of xmlAttribute:
       let (k, v) = (p.attrKey, p.attrValue)
-      if dansAssertion:
+      if dansFonction and not dansAssertion:
+        case elemCourant
+        of "function":
+          if k == "name": result.fonctions[^1].nom = v
+          elif k == "as": result.fonctions[^1].typ = v
+        of "param":
+          if k == "name": result.fonctions[^1].params[^1].nom = v
+          elif k == "as": result.fonctions[^1].params[^1].typ = v
+        of "variable":
+          if k == "name": result.fonctions[^1].variables[^1].nom = v
+          elif k == "select": result.fonctions[^1].variables[^1].valeur = v
+        of "sequence":
+          if k == "select": result.fonctions[^1].corps = v
+        else: discard
+      elif dansAssertion:
         if profondeur == 0:
           case k
           of "id": cur.id = v
@@ -123,6 +159,8 @@ proc lireSchematron*(xml, nomFichier: string): Schematron {.raises: [ValueError]
           dansAssertion = false
       elif nom == "rule":
         dansRegle = false
+      elif nom == "function":
+        dansFonction = false
     of xmlError:
       raise newException(ValueError, p.errorMsg)
     of xmlEof:

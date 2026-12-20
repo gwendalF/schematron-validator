@@ -10,7 +10,8 @@ type
   NonSupporte* = object of CatchableError
 
   Axe* = enum
-    axEnfant, axAttribut, axParent, axSoi, axDescendant
+    axEnfant, axAttribut, axParent, axSoi, axDescendant,
+    axAncetre, axAncetreOuSoi, axFrerePrecedent, axFrereSuivant, axPrecedent, axSuivant
 
   TestKind* = enum
     tNom          ## pfx:local ou local
@@ -21,7 +22,7 @@ type
 
   ExprKind* = enum
     eChaine, eNombre, eVariable, eAppel, eBinaire, eNegation, eSi,
-    eChemin, eContexte, eFiltre, eMap
+    eChemin, eContexte, eFiltre, eMap, eSequence, eQuantifie, eConversion
 
   Etape* = object
     axe*: Axe
@@ -55,6 +56,16 @@ type
     of eMap:
       source*: Expr                     ## chemin/f(…) : f évaluée pour chaque
       appel*: Expr                      ## nœud de source, pris comme contexte
+    of eSequence:
+      elements*: seq[Expr]              ## ('a', 'b', 'c')
+    of eQuantifie:
+      chaque*: bool                     ## every (true) ou some (false)
+      liaisons*: seq[(string, Expr)]    ## $v in expr, …
+      satisfait*: Expr
+    of eConversion:
+      valeur*: Expr                     ## valeur castable as / cast as type
+      versType*: string                 ## "xs:decimal", "xs:date"…
+      teste*: bool                      ## true : castable as ; false : cast as
 
 # --- Lexique ------------------------------------------------------------
 
@@ -110,7 +121,7 @@ proc decouper(src: string): seq[Jeton] {.raises: [NonSupporte].} =
       let deux = if i + 1 < src.len: src[i .. i + 1] else: ""
       if deux in ["//", "!=", "<=", ">=", "..", "::"]:
         result.add Jeton(kind: jSymbole, texte: deux); i += 2
-      elif c in {'/', '(', ')', '[', ']', '@', ',', '.', '*', '=', '<', '>', '+', '-', '|'}:
+      elif c in {'/', '(', ')', '[', ']', '@', ',', '.', '*', '=', '<', '>', '+', '-', '|', '?'}:
         result.add Jeton(kind: jSymbole, texte: $c); inc i
       else:
         raise newException(NonSupporte, "caractère inattendu : " & c)
@@ -135,6 +146,7 @@ proc attendre(a: var Analyseur, s: string) {.raises: [NonSupporte].} =
   inc a.i
 
 proc expr(a: var Analyseur): Expr {.raises: [NonSupporte].}
+proc et(a: var Analyseur): Expr {.raises: [NonSupporte].}
 
 func binaire(op: string, g, d: Expr): Expr =
   Expr(kind: eBinaire, op: op, gauche: g, droite: d)
@@ -170,6 +182,12 @@ proc etape(a: var Analyseur, axe = axEnfant): Etape {.raises: [NonSupporte].} =
     of "attribute": ax = axAttribut
     of "self": ax = axSoi
     of "parent": ax = axParent
+    of "ancestor": ax = axAncetre
+    of "ancestor-or-self": ax = axAncetreOuSoi
+    of "preceding-sibling": ax = axFrerePrecedent
+    of "following-sibling": ax = axFrereSuivant
+    of "preceding": ax = axPrecedent
+    of "following": ax = axSuivant
     else: raise newException(NonSupporte, "axe " & nomAxe & ":: non supporté")
   var e = Etape(axe: ax)
   let j = a.courant
@@ -208,8 +226,8 @@ proc suiteDeChemin(a: var Analyseur, c: Expr): Expr {.raises: [NonSupporte].} =
     inc a.i
     if desc: c.etapes.add Etape(axe: axDescendant, test: tNoeud)
     # cac:Ligne/xs:decimal(cbc:Montant) : f appliquée à chaque nœud du chemin
-    if a.courant.kind == jNom and a.suivant.kind == jSymbole and a.suivant.texte == "(" and
-       a.courant.texte notin ["node", "text"]:
+    if (a.courant.kind == jNom and a.suivant.kind == jSymbole and a.suivant.texte == "(" and
+        a.courant.texte notin ["node", "text"]) or a.est("("):
       result = Expr(kind: eMap, source: c, appel: primaire(a))
       if a.est("/") or a.est("//"):
         raise newException(NonSupporte, "étape après une fonction dans un chemin")
@@ -228,9 +246,17 @@ proc primaire(a: var Analyseur): Expr =
   of jSymbole:
     if j.texte == "(":
       inc a.i
-      if a.est(")"): raise newException(NonSupporte, "séquence vide ()")
+      if a.est(")"):
+        inc a.i
+        return Expr(kind: eSequence)            # () : séquence vide
       let e = expr(a)
-      if a.est(","): raise newException(NonSupporte, "séquence (a, b)")
+      if a.est(","):
+        var elts = @[e]
+        while a.est(","):
+          inc a.i
+          elts.add expr(a)
+        a.attendre(")")
+        return Expr(kind: eSequence, elements: elts)
       a.attendre(")")
       e
     else:
@@ -247,7 +273,7 @@ proc primaire(a: var Analyseur): Expr =
       if not a.estMot("else"): raise newException(NonSupporte, "else attendu")
       inc a.i
       return Expr(kind: eSi, condition: c, alors: x, sinon: expr(a))
-    if j.texte in ["some", "every", "for", "let"] and a.suivant.kind == jVariable:
+    if j.texte in ["for", "let"] and a.suivant.kind == jVariable:
       raise newException(NonSupporte, "expression " & j.texte & " $… non supportée")
     # appel de fonction
     inc a.i
@@ -267,7 +293,27 @@ func estAppel(a: Analyseur): bool =
   a.courant.kind == jNom and a.suivant.kind == jSymbole and a.suivant.texte == "(" and
     a.courant.texte notin ["node", "text"]
 
+proc quantifiee(a: var Analyseur): Expr {.raises: [NonSupporte].} =
+  ## some|every $v in E (, $w in F)* satisfies C
+  result = Expr(kind: eQuantifie, chaque: a.courant.texte == "every")
+  inc a.i
+  while true:
+    if a.courant.kind != jVariable: raise newException(NonSupporte, "$variable attendue")
+    let v = a.courant.texte
+    inc a.i
+    if not a.estMot("in"): raise newException(NonSupporte, "in attendu")
+    inc a.i
+    result.liaisons.add (v, et(a))
+    if a.est(","): inc a.i
+    else: break
+  if not a.estMot("satisfies"): raise newException(NonSupporte, "satisfies attendu")
+  inc a.i
+  result.satisfait = et(a)
+
 proc cheminOuPrimaire(a: var Analyseur): Expr {.raises: [NonSupporte].} =
+  if a.courant.kind == jNom and a.courant.texte in ["some", "every"] and
+     a.suivant.kind == jVariable:
+    return quantifiee(a)
   if a.est("/") or a.est("//"):
     let c = Expr(kind: eChemin, absolu: true)
     if a.est("//"):
@@ -311,12 +357,27 @@ proc unaire(a: var Analyseur): Expr {.raises: [NonSupporte].} =
     inc a.i
   union(a)
 
-proc multiplicatif(a: var Analyseur): Expr {.raises: [NonSupporte].} =
+proc conversion(a: var Analyseur): Expr {.raises: [NonSupporte].} =
+  ## E castable as xs:T  /  E cast as xs:T
   result = unaire(a)
+  if (a.estMot("castable") or a.estMot("cast")) and a.suivant.kind == jNom and
+     a.suivant.texte == "as":
+    let teste = a.courant.texte == "castable"
+    a.i += 2
+    if a.courant.kind != jNom: raise newException(NonSupporte, "type attendu après as")
+    var t = a.courant.texte
+    inc a.i
+    if a.est("?"): inc a.i
+    result = Expr(kind: eConversion, valeur: result, versType: t, teste: teste)
+  elif a.estMot("instance") or a.estMot("treat"):
+    raise newException(NonSupporte, a.courant.texte & " of / as non supporté")
+
+proc multiplicatif(a: var Analyseur): Expr {.raises: [NonSupporte].} =
+  result = conversion(a)
   while a.est("*") or a.estMot("div") or a.estMot("mod") or a.estMot("idiv"):
     let op = a.courant.texte
     inc a.i
-    result = binaire(op, result, unaire(a))
+    result = binaire(op, result, conversion(a))
 
 proc additif(a: var Analyseur): Expr {.raises: [NonSupporte].} =
   result = multiplicatif(a)
@@ -338,7 +399,7 @@ proc comparaison(a: var Analyseur): Expr {.raises: [NonSupporte].} =
     inc a.i
     result = binaire(Comparaisons[ComparaisonsValeur.find(j.texte)], result, additif(a))
 
-proc et(a: var Analyseur): Expr {.raises: [NonSupporte].} =
+proc et(a: var Analyseur): Expr =
   result = comparaison(a)
   while a.estMot("and"):
     inc a.i

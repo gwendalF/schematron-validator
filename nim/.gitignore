@@ -3,4 +3,6 @@
 !/src/*.nim
 /tests/*
 !/tests/*.nim
+/jeux/*
+!/jeux/*.nim
 nimcache/
