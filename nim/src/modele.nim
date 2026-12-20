@@ -20,7 +20,11 @@ type
     context*: string
     asserts*: seq[Assertion]
 
+  Liaison* = object
+    prefixe*, uri*: string
+
   Schematron* = object
+    ns*: seq[Liaison]          ## les <ns prefix="cbc" uri="…"/>
     regles*: seq[Regle]
 
 func nomLocal(nom: string): string =
@@ -39,6 +43,7 @@ proc lireSchematron*(xml, nomFichier: string): Schematron {.raises: [ValueError]
     raise newException(ValueError, nomFichier & " : " & e.msg)
   var cur: Assertion
   var dansAssertion = false
+  var elemCourant = ""      # élément dont on lit les attributs
   var profondeur = 0          # sous-éléments (<value-of>, <name>…) dans le message
   while true:
     try:
@@ -48,10 +53,13 @@ proc lireSchematron*(xml, nomFichier: string): Schematron {.raises: [ValueError]
     case p.kind
     of xmlElementOpen, xmlElementStart:
       let nom = nomLocal(p.elementName)
+      elemCourant = nom
       if dansAssertion:
         inc profondeur
       elif nom == "rule":
         result.regles.add Regle()
+      elif nom == "ns":
+        result.ns.add Liaison()
       elif nom in ["assert", "report"] and result.regles.len > 0:
         cur = Assertion(genre: (if nom == "assert": gAssert else: gReport))
         dansAssertion = true
@@ -63,6 +71,9 @@ proc lireSchematron*(xml, nomFichier: string): Schematron {.raises: [ValueError]
         of "flag": cur.flag = p.attrValue
         of "test": cur.test = p.attrValue
         else: discard
+      elif not dansAssertion and elemCourant == "ns" and result.ns.len > 0:
+        if p.attrKey == "prefix": result.ns[^1].prefixe = p.attrValue
+        elif p.attrKey == "uri": result.ns[^1].uri = p.attrValue
       elif not dansAssertion and result.regles.len > 0 and p.attrKey == "context":
         result.regles[^1].context = p.attrValue
     of xmlCharData, xmlWhitespace, xmlCData:
