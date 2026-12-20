@@ -499,8 +499,6 @@ compilé une fois.
 
 Go : `schvalid/rules/fr`, une lecture (`rt.Parse`) puis les jeux du flux.
 Rust ne compile les jeux France que sur demande (`SCH_DIRS=france`) : pas mesuré.
-Point à reprendre : les règles BR-FR coûtent en Nim autant que le jeu
-principal (Go : 0,2 à 0,5 ms de plus pour le flux complet).
 
 
 ## Et à l'exécution, il faut un XPath ?
