@@ -29,6 +29,8 @@ nim c -d:release -o:schcat src/schcat.nim
 ./schcat peppol_en16931_ubl PEPPOL-EN16931-R001
 nim c -r tests/test_catalogue.nim          # depuis nim/
 nim c -r tests/test_dom.nim
+nim c -r tests/test_decimal.nim
+nim c -r tests/test_regex.nim
 nim c -d:voirGenere src/schcat.nim         # affiche l'AST généré
 ```
 
@@ -40,7 +42,7 @@ nim c -d:voirGenere src/schcat.nim         # affiche l'AST généré
 | `src/generateur.nim` | La macro : modèle → AST. Pas de logique de lecture ici. |
 | `src/interning.nim` | `Sym` et l'interner (étape 2). |
 | `src/dom.nim` | DOM compact et sa lecture, sans exception (étape 2). |
-| `src/schcat.nim` | Outil en ligne de commande : catalogues, et `doc` pour charger une facture. |
+| `src/schcat.nim` | Outil en ligne de commande : catalogues, `doc`, `valider`, `nontraduites`. |
 
 ### Pas de crash
 
@@ -77,29 +79,106 @@ lent : presque tout part dans `std/parsexml` (streams, une chaîne allouée par
 événement) et la construction des noms `{uri}local`. Un lecteur maison
 zero-copy, comme celui de `go/schrt`, est prévu avant le benchmark.
 
-## Et à l'exécution, il faut un XPath ?
+## Étape 3 — XPath compilé en Nim
 
-Non : il n'y a **aucun moteur XPath** à l'exécution. Les XPath du Schematron
-sont analysés à la compilation (étape 3) et la macro les traduit en boucles
-Nim sur le DOM. Par exemple `count(cac:InvoiceLine) > 0`, dans le contexte
-`/ubl:Invoice`, devient en substance :
+`validateurSchematron(peppol, "…/peppol_en16931_ubl.sch")` traduit tout le
+Schematron, à la compilation, en procs Nim. Il génère `peppolValider(doc,
+noms)`, `peppolInterner()` et `peppolNonTraduites`, la liste explicite de ce
+qui n'a pas été traduit : le générateur n'est jamais silencieux.
 
-```nim
-var n = 0
-for e in doc.enfants(contexte):
-  if doc.noeuds[e].nom == Sym(12): inc n   # 12 = cac:InvoiceLine, fixé à la compilation
-n > 0
+```sh
+./schcat                                         # couverture par jeu
+./schcat valider test_peppol ../tests/fixtures/test_invalid.xml
+./schcat nontraduites peppol_en16931_ubl
+nim c -r tests/test_validation.nim
+nim c -d:detailNonTraduites src/schcat.nim       # une alerte par règle non traduite
 ```
 
-L'exécution n'a besoin que du DOM, des `Sym`, et d'une petite bibliothèque
-écrite à la main pour les fonctions XPath (`normalize-space`, décimaux…).
-Ce qu'on appelle « XPath simple » est donc *compilé*, pas interprété.
+| Jeu | Assertions | Traduites |
+|---|---|---|
+| `test_peppol` | 8 | 8 |
+| `peppol_en16931_ubl` | 294 | 185 |
+| `en16931_ubl` | 982 | 863 |
+
+Vérifications :
+
+- `test_peppol` donne **exactement les erreurs attendues par le test Rust**
+  (`src/lib.rs`, `invalid_invoice_reports_each_rule`), emplacement compris ;
+- comme le test Rust `official_examples_are_valid`, aucune des factures
+  officielles n'a d'erreur fatale, ni en Peppol ni en EN16931 (sur les règles
+  traduites).
+
+### Comment c'est construit
+
+| Fichier | Rôle | Tourne |
+|---|---|---|
+| `src/xpath.nim` | Analyse d'un sous-ensemble de XPath 2.0 en arbre (`Expr`) | compilation |
+| `src/traducteur.nim` | `Expr` → AST Nim, avec un type statique par expression (`Typ`) qui choisit conversions et comparaisons | compilation |
+| `src/regex.nim` | `matches()` : regex analysée à la compilation, mise en correspondance à l'exécution (pas de PCRE) | les deux |
+| `src/decimal.nim` | `xs:decimal` exact sur 64 bits ; débordement ou erreur → « absent », jamais d'exception | exécution |
+| `src/rt.nim` | Étapes de chemin, valeur textuelle, comparaisons générales, fonctions de chaîne | exécution |
+
+Le code généré : une proc par règle (découpée par morceaux de 40 assertions
+pour les très grosses règles), une petite proc par motif `context` et par
+variable globale, et une boucle unique sur les éléments du document. Dans
+chaque pattern, la première règle dont le motif correspond s'applique, comme en
+Schematron. Les textes des erreurs sont dans une table constante : chaque test
+généré ne contient qu'un indice. Toutes les procs sont `{.raises: [].}`.
+
+### Temps de compilation
+
+Pour les trois jeux (1 284 assertions) : environ 16 s, dont 6 s côté Nim
+(macro dans la VM et génération du C). Le reste, c'est gcc en `-O3`. La
+première version produisait 129 000 lignes de C et prenait 52 s ; deux
+optimisations du code généré ont suffi :
+
+- un chemin simple en contexte booléen (`not(cac:X)`, `count(a/b)`) devient
+  un appel unique sans allocation (`existeChemin(d, c, [Sym(4), Sym(9)])`) :
+  une règle EN16931 contient 728 tests de ce genre ;
+- les grosses règles sont découpées en morceaux, car gcc ralentit beaucoup
+  sur les très grosses fonctions.
+
+À vérifier avant d'ajouter les jeux France, plus volumineux.
+
+### Bug de la VM de Nim contourné
+
+Avec Nim 2.4.4, une exception rattrapée pendant la compilation ne libère pas
+sa profondeur d'appel dans la VM. Après une centaine de règles non traduites,
+on dépasse la limite (2000) alors que la pile réelle reste sous 30 appels.
+`config.nims` relève la limite ; reproduction en 10 lignes dans
+`tests/bug_vm_profondeur.nim`.
+
+### Limites connues
+
+- Non traduit pour l'instant : `some/every … satisfies`, séquences `(a, b)`,
+  `text()`, `substring()`, `translate()`, `number()`, `xs:date()`, axes
+  `ancestor::` et `preceding::`, et les fonctions propres à Peppol (`u:gln`,
+  `u:mod11`, `u:slack`…), à écrire à la main.
+- Si le motif d'une règle n'est pas traduit, ses assertions sont listées comme
+  non traduites. Les règles suivantes du même pattern peuvent alors
+  s'appliquer à des nœuds qui leur auraient échappé.
+- Une comparaison entre un nœud et un nombre se fait en `xs:decimal` (XPath
+  2.0 passerait par `xs:double`) : identique pour des montants.
+
+## Et à l'exécution, il faut un XPath ?
+
+Non : il n'y a **aucun moteur XPath** à l'exécution. La macro a déjà traduit
+chaque XPath en code Nim. Par exemple `count(cac:InvoiceLine) >= 1`, dans le
+contexte `/ubl:Invoice`, devient :
+
+```nim
+comparer(compteChemin(d, c, [Sym(12)]), Dec(m: 1, e: 0, ok: true), oGe)
+```
+
+où `Sym(12)` est l'id de `cac:InvoiceLine`, fixé à la compilation. L'exécution
+n'a besoin que du DOM, des `Sym` et de `rt.nim`, une petite bibliothèque écrite
+à la main. Ce qu'on appelle « XPath simple » est donc *compilé*, pas
+interprété.
 
 ## Étapes suivantes
 
-3. Sous-ensemble XPath compilé en Nim par macros
-4. Décimal exact et arrondi XPath
-5. Jeux Peppol, EN16931 et France complets, avec liste explicite de ce qui
-   n'est pas traduit
-6. Benchmark dans le même protocole que `bench-go` / `bench-saxon`, et test
-   différentiel contre Saxon
+4. Compléter la couverture (Peppol, EN16931, puis France), fonctions `u:*`
+   écrites à la main ; vérifier le temps de compilation sur les jeux France
+5. Tests unitaires officiels OpenPEPPOL et test différentiel contre Saxon
+6. Benchmark dans le même protocole que `bench-go` / `bench-saxon`, avec
+   un lecteur XML maison si la lecture pèse trop

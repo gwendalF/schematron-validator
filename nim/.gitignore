@@ -1,4 +1,6 @@
 /schcat
-/tests/test_catalogue
-/tests/test_dom
+/src/*
+!/src/*.nim
+/tests/*
+!/tests/*.nim
 nimcache/
