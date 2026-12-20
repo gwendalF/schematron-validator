@@ -190,3 +190,4 @@ proc principal(args: seq[string]): int {.raises: [].} =
 
 when isMainModule:
   quit(principal(commandLineParams()))
+# x

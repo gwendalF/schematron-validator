@@ -36,6 +36,76 @@ var erreurXPath* {.threadvar.}: bool
   ## l'erreur vaut « ne correspond pas » ; dans une assertion, elle est
   ## signalée (flag « erreur-dynamique »), comme Saxon qui s'arrêterait.
 
+template et*(a, b: bool): bool =
+  ## `a and b` (évaluation paresseuse conservée : c'est un template). Écrit
+  ## comme un appel, le code généré reste valide quand `repr` coupe les
+  ## longues lignes (une coupure après `and` peut casser l'indentation).
+  a and b
+
+template ou*(a, b: bool): bool =
+  ## `a or b`, voir `et`.
+  a or b
+
+# --- Boucles du code généré, sous forme de templates --------------------------
+# Le code généré n'écrit pas de `(block: …)` au milieu des expressions (fragile
+# une fois rendu en texte) : il appelle ces templates, développés à la
+# compilation (aucun coût à l'exécution).
+
+proc ajouter*(r: var seq[Dec], v: Dec) =
+  ## xs:decimal(()) est une séquence vide : rien à ajouter
+  if v.ok: r.add v
+proc ajouter*[T](r: var seq[T], v: T) = r.add v
+proc ajouter*[T](r: var seq[T], v: seq[T]) = r.add v
+
+# Paramètres `untyped` et type des éléments donné explicitement : un paramètre
+# `typed` (ou un typeof) ferait analyser chaque argument deux fois, et le coût
+# doublerait à chaque niveau d'imbrication (les règles Factur-X EXTENDED sont
+# très imbriquées : 9 minutes de compilation au lieu de 40 s).
+
+template filtreSeq*(src, x: untyped, T: typedesc, cond: untyped): untyped =
+  ## src[cond] : les éléments de src (liés à x) pour lesquels cond est vraie.
+  block:
+    var r: seq[T]
+    for x in src:
+      if cond: r.add x
+    r
+
+template pourChaque*(src, x: untyped, T: typedesc, valeur: untyped): untyped =
+  ## for x in src return valeur (valeur : un T ou une seq[T]), concaténé.
+  block:
+    var r: seq[T]
+    for x in src:
+      # la valeur d'abord dans une variable : `ajouter` est surchargé, et
+      # Nim ré-analyserait sinon l'expression pour chaque surcharge candidate
+      # (3 puissance le nombre de « for » imbriqués)
+      let v = valeur
+      ajouter(r, v)
+    r
+
+proc enSeq*(v: Dec): seq[Dec] = (if v.ok: @[v] else: @[])
+proc enSeq*[T](v: T): seq[T] = @[v]
+proc enSeq*[T](v: seq[T]): seq[T] = v
+
+func present*(v: Dec): bool = v.ok          ## une variable « $x in xs:decimal(()) » est vide
+func present*(v: string): bool = true
+func present*(v: bool): bool = true
+
+template quelque*(src, x, cond: untyped): bool =
+  ## some x in src satisfies cond
+  block:
+    var ok = false
+    for x in src:
+      if cond: (ok = true; break)
+    ok
+
+template chaque*(src, x, cond: untyped): bool =
+  ## every x in src satisfies cond
+  block:
+    var ok = true
+    for x in src:
+      if not cond: (ok = false; break)
+    ok
+
 func docItem*(): Item = Item(noeud: Aucun, attr: -1)
 func itemDe*(n: Idx): Item = Item(noeud: n, attr: -1)
 func estElement(it: Item): bool = it.noeud != Aucun and it.attr < 0
@@ -196,6 +266,68 @@ func nieme*[T](src: seq[T], k: int): seq[T] =
   ## Prédicat numérique [k] (1 = premier), sur des nœuds ou des valeurs.
   if k >= 1 and k <= src.len: @[src[k - 1]] else: @[]
 
+proc nieme*[T](src: seq[T], k: Dec): seq[T] =
+  ## Prédicat de position calculé : $digits[$i + 1].
+  if k.ok and k.estEntier and k >= decimalDe(1) and k <= decimalDe(src.len):
+    @[src[int(reduireEntier(k)) - 1]]
+  else: @[]
+
+func derniere*[T](src: seq[T]): seq[T] =
+  ## [last()]
+  if src.len > 0: @[src[^1]] else: @[]
+
+func renverse*[T](src: seq[T]): seq[T] =
+  ## reverse()
+  for k in countdown(src.high, 0): result.add src[k]
+
+proc intervalleDec*(a, b: Dec): seq[Dec] =
+  ## a to b (entiers) ; au plus un million de valeurs.
+  if not (a.ok and b.ok and a.estEntier and b.estEntier):
+    if a.ok and b.ok: erreurXPath = true
+    return
+  let (x, y) = (reduireEntier(a), reduireEntier(b))
+  if y - x > 1_000_000: (erreurXPath = true; return)
+  for k in x .. y: result.add decimalDe(k)
+
+proc codesCaracteres*(s: string): seq[Dec] =
+  ## string-to-codepoints()
+  for r in s.runes: result.add decimalDe(int32(r))
+
+proc depuisCodes*(xs: seq[Dec]): string =
+  ## codepoints-to-string()
+  for x in xs:
+    if not (x.ok and x.estEntier) or x < decimalDe(1) or decimalDe(0x10FFFF) < x:
+      erreurXPath = true
+      continue
+    result.add $Rune(int(reduireEntier(x)))
+
+proc unDec*(xs: seq[Dec]): Dec =
+  ## Une séquence de nombres là où XPath n'en permet qu'un : vide -> absent,
+  ## plusieurs -> erreur dynamique.
+  if xs.len > 1: erreurXPath = true
+  if xs.len > 0: xs[0] else: Absent
+
+proc ebvBooleens*(xs: seq[bool]): bool =
+  ## Valeur booléenne d'une séquence de booléens (chemin/(test)) : un seul
+  ## booléen -> sa valeur ; plusieurs -> erreur dynamique FORG0006 (Saxon).
+  if xs.len > 1: erreurXPath = true
+  xs.len > 0 and xs[0]
+
+proc versBooleen*(s: string): bool =
+  ## cast as xs:boolean
+  case s.strip
+  of "true", "1": true
+  of "false", "0": false
+  else: (erreurXPath = true; false)
+
+proc formatEntier*(x: Dec, largeur: int): string =
+  ## format-integer(x, '00…0') : entier complété par des zéros.
+  if not (x.ok and x.estEntier): (erreurXPath = true; return "")
+  let v = reduireEntier(x)
+  result = $abs(v)
+  while result.len < largeur: result = "0" & result
+  if v < 0: result = "-" & result
+
 proc textes*(d: Doc, src: seq[Item]): seq[string] =
   ## …/text() : le texte direct de chaque élément (vide : pas de nœud texte).
   for it in src:
@@ -204,6 +336,13 @@ proc textes*(d: Doc, src: seq[Item]): seq[string] =
       if t.len > 0: result.add t
 
 # --- Chemins simples (enfant/enfant/…, sans prédicat) : sans allocation ------
+
+func parentDe*(d: Doc, n: Idx): Idx =
+  ## Parent de n (Aucun si n est la racine ou Aucun) : pour les motifs.
+  if n >= 0 and n < d.noeuds.len: d.noeuds[n].parent else: Aucun
+
+func nomDe*(d: Doc, n: Idx): Sym =
+  if n >= 0 and n < d.noeuds.len: d.noeuds[n].nom else: SymAucun
 
 proc existeDepuis(d: Doc, n: Idx, noms: openArray[Sym], k: int): bool =
   if k == noms.len: return true
@@ -621,3 +760,24 @@ type
     chercher*: proc (id: string): int {.nimcall, raises: [].}
     nonTraduites*: seq[(string, string)]
     nbAssertions*: int
+
+proc moduloChaine*(s: string, m: Dec, entier: bool): Dec =
+  ## xs:integer(s) (ou xs:decimal(s)) mod m, où s peut dépasser 64 bits (un IBAN converti en
+  ## chiffres en compte une trentaine) : reste calculé chiffre par chiffre.
+  let t = s.strip
+  if not (m.ok and m.estEntier) or m.estNul or t.len == 0:
+    erreurXPath = true
+    return Absent
+  let mm = abs(reduireEntier(m))
+  if mm > 1_000_000_000: return modulo(decStrict(t), m)     # cas inhabituel
+  var k = 0
+  var negatif = false
+  if t[0] in {'+', '-'}: (negatif = t[0] == '-'; k = 1)
+  if k >= t.len: (erreurXPath = true; return Absent)
+  var reste: int64 = 0
+  for j in k ..< t.len:
+    if t[j] notin {'0'..'9'}:
+      if entier: (erreurXPath = true; return Absent)
+      return modulo(decStrict(t), m)                        # xs:decimal avec virgule
+    reste = (reste * 10 + int64(ord(t[j]) - ord('0'))) mod mm
+  decimalDe(if negatif: -reste else: reste)                 # signe du dividende (XPath)

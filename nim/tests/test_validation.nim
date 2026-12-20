@@ -34,6 +34,10 @@ validateurSchematron(peppol, "../../schematron/peppol_en16931_ubl.sch")
 validateurSchematron(en16931, "../../schematron/en16931_ubl.sch")
 
 suite "jeux réels, sur les factures officielles":
+  test "Peppol et EN16931 : tout est traduit":
+    check peppolNonTraduites.len == 0
+    check en16931NonTraduites.len == 0
+
   # Même attente que le test Rust official_examples_are_valid : aucune
   # erreur fatale (sur les règles traduites), sauf sales-order-example.
   for jeu in ["peppol", "en16931"]:
@@ -71,9 +75,7 @@ suite "assertion native (natif.nim)":
       if e.id == "PEPPOL-COMMON-R049": inc result
 
   test "PEPPOL-COMMON-R049 : clé de Luhn écrite à la main":
-    check (peppolNonTraduites.len > 0)            # le jeu n'est pas complet…
-    for (id, _) in peppolNonTraduites:
-      check id != "PEPPOL-COMMON-R049"           # …mais R049 est couverte
+    check peppolNonTraduites.len == 0             # tout est traduit (étape 6)
     check ids049(facture("5560360793")) == 0      # numéro valide
     check ids049(facture("5560360794")) == 1      # mauvaise clé
     check ids049(facture("55603607")) == 1        # mauvaise longueur
