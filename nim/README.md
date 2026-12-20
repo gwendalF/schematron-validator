@@ -31,6 +31,7 @@ nim c -r tests/test_catalogue.nim          # depuis nim/
 nim c -r tests/test_dom.nim
 nim c -r tests/test_decimal.nim
 nim c -r tests/test_regex.nim
+nim c -d:release -r tests/test_france.nim
 nim c -d:voirGenere src/schcat.nim         # affiche l'AST généré
 ```
 
@@ -42,6 +43,8 @@ nim c -d:voirGenere src/schcat.nim         # affiche l'AST généré
 | `src/generateur.nim` | La macro : modèle → AST. Pas de logique de lecture ici. |
 | `src/interning.nim` | `Sym` et l'interner (étape 2). |
 | `src/dom.nim` | DOM compact et sa lecture, sans exception (étape 2). |
+| `src/natif.nim` | Ce qui est écrit à la main : assertions, motifs et fonctions natives (étape 4). |
+| `jeux/*.nim` | Un module par Schematron ; `jeux/tous.nim` les réunit (étape 4). |
 | `src/schcat.nim` | Outil en ligne de commande : catalogues, `doc`, `valider`, `nontraduites`. |
 
 ### Pas de crash
@@ -150,15 +153,102 @@ on dépasse la limite (2000) alors que la pile réelle reste sous 30 appels.
 
 ### Limites connues
 
-- Non traduit pour l'instant : `some/every … satisfies`, séquences `(a, b)`,
-  `text()`, `substring()`, `translate()`, `number()`, `xs:date()`, axes
-  `ancestor::` et `preceding::`, et les fonctions propres à Peppol (`u:gln`,
-  `u:mod11`, `u:slack`…), à écrire à la main.
+- Encore non traduit (voir `schcat nontraduites <jeu>`) : `for … return`,
+  `instance of`, regex dans une variable, quelques fonctions XSLT à
+  `xsl:choose` (`u:check-lux-0240`…), et les variables Peppol grecques.
+- `xs:date()` reste une chaîne `AAAA-MM-JJ` comparée lexicalement ;
+  `number()` passe par `xs:decimal` (pas de notation scientifique).
 - Si le motif d'une règle n'est pas traduit, ses assertions sont listées comme
   non traduites. Les règles suivantes du même pattern peuvent alors
   s'appliquer à des nœuds qui leur auraient échappé.
 - Une comparaison entre un nœud et un nombre se fait en `xs:decimal` (XPath
   2.0 passerait par `xs:double`) : identique pour des montants.
+
+## Étape 4 — couverture, jeux France, règles écrites à la main
+
+Un module par Schematron dans `jeux/` (17 jeux, dont 14 France) ; `jeux/tous.nim`
+les réunit (`-d:sansFrance` pour s'en passer). Chaque module expose un objet
+`Jeu` (`<nom>Jeu`) : validation, interner, catalogue, ce qui n'est pas traduit.
+
+```sh
+nim c -d:release -o:schcat src/schcat.nim     # puis ./schcat pour la couverture
+nim c -d:release -r tests/test_france.nim     # comparaison avec Saxon
+```
+
+| Jeu | Assertions | Traduites |
+|---|---|---|
+| peppol | 294 | 274 |
+| en16931Ubl | 982 | 950 |
+| frCiiBrfr, frCiiBrfrWarning, frFlux10 | 171, 171, 150 | toutes |
+| frCiiEn16931 / frUblEn16931 | 806 / 979 | 803 / 947 |
+| frCiiExtended / frUblExtended | 773 / 953 | 768 / 927 |
+| frFxBasicwl / frFxEn16931 / frFxExtended | 337 / 627 / 1 464 | 336 / 624 / 1 429 |
+| frUblBrfr(Warning), frCdar(Warning) | 175, 43 | 171, 42 |
+| **Total** | **8 151** | **7 952 (97,6 %)** |
+
+**Contre Saxon** : `tests/test_france.nim` valide les factures officielles
+France avec chaque jeu et compare aux résultats de Saxon-HE
+(`tests/fixtures/france/saxon_refs.json`) : **241 comparaisons, 0 écart**.
+
+Ce qui a été ajouté au traducteur :
+
+- les `xsl:function` du Schematron (toutes les `custom:…` France, `u:slack`…)
+  deviennent de vraies procs Nim, générées au premier appel ;
+- `document('…_codedb.xml')/…[@value=$x]` (listes de codes Factur-X) : le
+  fichier est lu **à la compilation** par notre propre lecteur XML, la liste
+  est filtrée et rangée dans une constante ; il ne reste à l'exécution qu'un
+  test d'appartenance ;
+- `some/every … satisfies`, `castable as`, `cast as`, séquences `('A', 'B')`,
+  étapes `a/(b | c)`, `…/text()`, axes `ancestor::`, `preceding(-sibling)::`,
+  `name()`, `substring()`, `tokenize()`, `replace()`, `translate()`,
+  `distinct-values()`, `string-join()`, `min/max`, `abs`, `mod`, `idiv`…
+- les motifs `(a | b)/c[…]` et `(…)[prédicat]` ;
+- les listes littérales et les regex sont des `const` partagées (une seule
+  copie dans le C par valeur).
+
+### Écrire une règle à la main : `src/natif.nim`
+
+Tout ce que le générateur ne traduit pas peut s'écrire en Nim, dans un seul
+fichier, avec trois registres :
+
+| Registre | Remplace | Signature |
+|---|---|---|
+| `AssertionsNatives` | le test d'**une** assertion (jeu + id) | `proc (d: Doc, noms: Interner, c: Item): bool` |
+| `MotifsNatifs` | le `context` d'une règle non traduit | `proc (d: Doc, noms: Interner, n: Idx): bool` |
+| `FonctionsNatives` | une fonction XSLT (`u:gln`…) partout | types déclarés en clair |
+
+Exemple fourni : `PEPPOL-COMMON-R049` (numéro d'organisation suédois, clé de
+Luhn), dont le XPath appelle `u:checkSEOrgnr` (XSLT avec `xsl:choose`) :
+
+```nim
+AssertionNative(jeu: "peppol", id: "PEPPOL-COMMON-R049", procNim: "peppolCommonR049")
+
+proc peppolCommonR049*(d: Doc, noms: Interner, c: Item): bool {.raises: [].} =
+  let v = normaliserEspaces(chaineDe(d, c))
+  ...
+```
+
+Une entrée native prend le pas sur la traduction automatique (ce qui permet
+aussi de corriger une traduction), et une entrée qui ne correspond à aucune
+règle du jeu déclenche une alerte de compilation. Des aides (`enfants`,
+`texte`, `attribut`, constantes `Cbc`/`Cac`) évitent de manipuler les `Sym`.
+
+### Temps de compilation
+
+| Construction (2 cœurs, à froid) | Temps |
+|---|---|
+| 3 jeux (étape 3, un seul module) | 16 s |
+| 3 jeux, un module chacun | 11 s |
+| `schcat -d:sansFrance` (3 jeux) | 30 s |
+| tous les jeux (17, dont France) | ~130 s |
+| recompilation sans changement des jeux | ~45 s (macros ré-exécutées, C en cache) |
+
+Les fichiers C des jeux sont compilés en parallèle et mis en cache par gcc ;
+Nim, lui, ré-exécute toutes les macros à chaque compilation. Pour développer,
+`-d:sansFrance` ou un test qui n'importe que le jeu concerné.
+
+`config.nims` relève aussi la limite d'itérations de la VM : lire la liste de
+codes Factur-X (266 Ko) à la compilation la dépasse.
 
 ## Et à l'exécution, il faut un XPath ?
 
@@ -177,8 +267,8 @@ interprété.
 
 ## Étapes suivantes
 
-4. Compléter la couverture (Peppol, EN16931, puis France), fonctions `u:*`
-   écrites à la main ; vérifier le temps de compilation sur les jeux France
-5. Tests unitaires officiels OpenPEPPOL et test différentiel contre Saxon
-6. Benchmark dans le même protocole que `bench-go` / `bench-saxon`, avec
-   un lecteur XML maison si la lecture pèse trop
+5. Tests unitaires officiels OpenPEPPOL (`rules/unit-UBL-*`) et test
+   différentiel sur factures mutées, comme pour Rust et Go
+6. Benchmark dans le même protocole que `bench-go` / `bench-saxon` (la
+   validation fait encore beaucoup d'allocations), avec un lecteur XML
+   maison si la lecture pèse trop

@@ -120,13 +120,65 @@ proc descendantsOuSoi*(d: Doc, src: seq[Item]): seq[Item] =
       inc k
   ordonner(result)
 
+proc ancetres*(d: Doc, src: seq[Item], s: Sym, avecSoi: bool, tous: bool): seq[Item] =
+  ## ancestor::nom (ou ancestor-or-self::, ou ::* si `tous`).
+  for it in src:
+    var x = (if it.attr >= 0: it.noeud elif avecSoi: it.noeud
+             elif it.noeud != Aucun: d.noeuds[it.noeud].parent else: Aucun)
+    while x != Aucun:
+      if tous or d.noeuds[x].nom == s: result.add itemDe(x)
+      x = d.noeuds[x].parent
+  ordonner(result)
+
+proc freres*(d: Doc, src: seq[Item], s: Sym, avant: bool, tous: bool): seq[Item] =
+  ## preceding-sibling::nom (avant) ou following-sibling::nom.
+  for it in src:
+    if not estElement(it): continue
+    let p = d.noeuds[it.noeud].parent
+    if p == Aucun: continue
+    for f in d.enfants(p):
+      if (avant and f < it.noeud) or (not avant and f > it.noeud):
+        if tous or d.noeuds[f].nom == s: result.add itemDe(f)
+  ordonner(result)
+
+proc precedents*(d: Doc, src: seq[Item], s: Sym, avant: bool, tous: bool): seq[Item] =
+  ## preceding::nom / following::nom : éléments avant (après) dans l'ordre du
+  ## document, ancêtres (descendants) exclus.
+  for it in src:
+    if it.noeud == Aucun: continue
+    var anc: seq[Idx]
+    var x = it.noeud
+    while x != Aucun:
+      anc.add x
+      x = d.noeuds[x].parent
+    for k in 0'i32 ..< d.noeuds.len.int32:
+      if not (tous or d.noeuds[k].nom == s): continue
+      if avant:
+        if k < it.noeud and k notin anc: result.add itemDe(k)
+      else:
+        if k > it.noeud:
+          var y = d.noeuds[k].parent
+          var dessous = false
+          while y != Aucun:
+            if y == it.noeud: (dessous = true; break)
+            y = d.noeuds[y].parent
+          if not dessous: result.add itemDe(k)
+  ordonner(result)
+
 proc union*(a, b: seq[Item]): seq[Item] =
   result = a & b
   ordonner(result)
 
-func nieme*(src: seq[Item], k: int): seq[Item] =
-  ## Prédicat numérique [k] (1 = premier).
+func nieme*[T](src: seq[T], k: int): seq[T] =
+  ## Prédicat numérique [k] (1 = premier), sur des nœuds ou des valeurs.
   if k >= 1 and k <= src.len: @[src[k - 1]] else: @[]
+
+proc textes*(d: Doc, src: seq[Item]): seq[string] =
+  ## …/text() : le texte direct de chaque élément (vide : pas de nœud texte).
+  for it in src:
+    if estElement(it):
+      let t = d.texteDe(d.noeuds[it.noeud].texte)
+      if t.len > 0: result.add t
 
 # --- Chemins simples (enfant/enfant/…, sans prédicat) : sans allocation ------
 
@@ -256,6 +308,48 @@ func comparer*(a: seq[Dec], b: Dec, op: OpCmp): bool =
   for x in a:
     if comparer(x, b, op): return true
 
+proc comparer*(d: Doc, a: seq[Item], b: seq[string], op: OpCmp): bool =
+  for it in a:
+    let sx = chaineDe(d, it)
+    for y in b:
+      if comparer(sx, y, op): return true
+
+func comparer*(a: seq[string], b: string, op: OpCmp): bool =
+  for x in a:
+    if comparer(x, b, op): return true
+
+func comparer*(a, b: seq[string], op: OpCmp): bool =
+  for x in a:
+    for y in b:
+      if comparer(x, y, op): return true
+
+func comparer*(a: seq[Dec], b: seq[Dec], op: OpCmp): bool =
+  for x in a:
+    for y in b:
+      if comparer(x, y, op): return true
+
+# --- Séquences de chaînes -------------------------------------------------------
+
+proc chainesDe*(d: Doc, src: seq[Item]): seq[string] =
+  for it in src: result.add chaineDe(d, it)
+
+func distinctes*(xs: seq[string]): seq[string] =
+  ## distinct-values() : premier de chaque, dans l'ordre.
+  for x in xs:
+    if x notin result: result.add x
+
+func joindre*(xs: seq[string], sep: string): string = xs.join(sep)
+func compte*(src: seq[string]): Dec = decimalDe(src.len)
+func premiere*(xs: seq[string]): string = (if xs.len > 0: xs[0] else: "")
+
+func extremum*(xs: seq[Dec], plusGrand: bool): Dec =
+  ## min() / max() ; séquence vide -> absent.
+  result = Absent
+  for x in xs:
+    if not x.ok: return Absent
+    if not result.ok or (plusGrand and result < x) or (not plusGrand and x < result):
+      result = x
+
 # --- Fonctions XPath sur les chaînes -------------------------------------------
 
 func normaliserEspaces*(s: string): string =
@@ -285,11 +379,69 @@ func avant*(s, motif: string): string =
   let k = s.find(motif)
   if k < 0: "" else: s[0 ..< k]
 
+func sansBlancs*(s: string): string = s.strip     ## pour xs:date()
 func contient*(s, motif: string): bool = motif.len == 0 or s.find(motif) >= 0
 func commencePar*(s, motif: string): bool = s.startsWith(motif)
 func finitPar*(s, motif: string): bool = s.endsWith(motif)
 func majuscules*(s: string): string = unicode.toUpper(s)
 func minuscules*(s: string): string = unicode.toLower(s)
+
+func sousChaine*(s: string, debut: Dec, longueur = Absent): string =
+  ## substring(s, debut, longueur) : positions XPath (1 = premier caractère),
+  ## bornes arrondies, en caractères et non en octets.
+  if not debut.ok: return ""
+  let runes = s.toRunes
+  let a = arrondi(debut)
+  var b = Absent
+  if longueur.ok: b = a + arrondi(longueur)
+  for k in 1 .. runes.len:
+    let p = decimalDe(k)
+    if a <= p and (not longueur.ok or p < b):
+      result.add $runes[k - 1]
+
+func traduireCars*(s, de, vers: string): string =
+  ## translate(s, de, vers)
+  let (rs, rde, rvers) = (s.toRunes, de.toRunes, vers.toRunes)
+  for r in rs:
+    let k = rde.find(r)
+    if k < 0: result.add $r
+    elif k < rvers.len: result.add $rvers[k]
+
+func nombre*(s: string): Dec =
+  ## number() : décimal ou absent (NaN) ; les comparaisons avec NaN sont fausses.
+  parseDec(s)
+
+func dateValide*(s: string): bool =
+  ## Forme AAAA-MM-JJ (fuseau optionnel ignoré), jour existant.
+  let t = s.strip
+  if t.len < 10 or t[4] != '-' or t[7] != '-': return false
+  for k in [0, 1, 2, 3, 5, 6, 8, 9]:
+    if t[k] notin {'0'..'9'}: return false
+  func entier(x: string): int =
+    for c in x: result = result * 10 + (ord(c) - ord('0'))   # chiffres déjà vérifiés
+  let (a, m, j) = (entier(t[0 .. 3]), entier(t[5 .. 6]), entier(t[8 .. 9]))
+  if m < 1 or m > 12 or j < 1: return false
+  let bissextile = (a mod 4 == 0 and a mod 100 != 0) or a mod 400 == 0
+  let jours = [31, (if bissextile: 29 else: 28), 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+  if j > jours[m - 1]: return false
+  t.len == 10 or t[10 .. ^1] == "Z" or (t.len == 16 and t[10] in {'+', '-'})
+
+proc nomQualifie*(d: Doc, noms: Interner, src: seq[Item]): string =
+  ## name() : le nom tel qu'écrit dans le document.
+  if src.len == 0: return ""
+  let it = src[0]
+  if it.attr >= 0:
+    let n = noms.nom(d.attrs[it.attr].nom)
+    let k = n.rfind('}')
+    return (if k >= 0: n[k + 1 .. ^1] else: n)
+  if it.noeud == Aucun: return ""
+  noms.nom(d.noeuds[it.noeud].brut)
+
+proc nomLocal*(d: Doc, noms: Interner, src: seq[Item]): string =
+  ## local-name()
+  let n = nomQualifie(d, noms, src)
+  let k = n.rfind(':')
+  if k >= 0: n[k + 1 .. ^1] else: n
 
 # --- Emplacement d'une erreur ---------------------------------------------------
 
@@ -317,3 +469,19 @@ proc signaler*(erreurs: var seq[Erreur], info: InfoAssertion, d: Doc,
                      chemin: chemin(d, noms, n))
 
 {.pop.}
+
+type
+  RegleInfo* = object
+    ## Une assertion « à plat », avec le contexte de sa règle (catalogue).
+    id*, flag*, context*, test*, message*: string
+    genre*: string
+
+  Jeu* = object
+    ## Tout ce que la macro génère pour un Schematron, réuni.
+    nom*, fichier*: string
+    valider*: proc (d: Doc, noms: Interner): seq[Erreur] {.nimcall, raises: [].}
+    interner*: proc (): Interner {.nimcall, raises: [].}
+    regles*: seq[RegleInfo]
+    chercher*: proc (id: string): int {.nimcall, raises: [].}
+    nonTraduites*: seq[(string, string)]
+    nbAssertions*: int

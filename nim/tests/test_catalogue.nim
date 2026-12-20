@@ -21,7 +21,7 @@ suite "catalogue généré à la compilation":
   test "report distingué d'assert":
     var reports = 0
     for r in testRegles:
-      if r.genre == gReport: inc reports
+      if r.genre == "report": inc reports
     check reports == 1
 
   test "le même code de lecture donne le même résultat à l'exécution":
