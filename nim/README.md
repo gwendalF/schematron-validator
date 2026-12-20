@@ -5,7 +5,7 @@ même idée : traduire chaque règle Schematron **une fois, à la compilation**.
 différence : ici, le générateur est une **macro Nim** qui produit directement
 de l'AST, sans fichier intermédiaire ni code sous forme de chaîne.
 
-On avance par étapes, chacune utilisable seule.
+Testé avec Nim 2.4.4. On avance par étapes, chacune utilisable seule.
 
 ## Étape 1 — catalogue des règles (cette étape)
 
@@ -42,8 +42,8 @@ nim c -d:voirGenere src/schcat.nim         # affiche l'AST généré
 ### Pas de crash
 
 - `principal` est marqué `{.raises: [].}` : le compilateur refuse toute
-  exception non traitée (il a d'ailleurs signalé que `XmlParser.close` hérite
-  d'un `raises: [Exception]` des streams, confiné dans `modele.nim`).
+  exception non traitée (il a d'ailleurs signalé que `XmlParser.close` peut
+  lever `IOError` ou `OSError`, traité dans `modele.nim`).
 - Un `.sch` mal formé lève `ValueError` ; à la compilation, c'est une erreur de
   compilation qui cite le fichier.
 - Limite : les *Defects* (index hors bornes…) ne sont pas suivis par
