@@ -96,6 +96,7 @@ qui n'a pas été traduit : le générateur n'est jamais silencieux.
 ```sh
 ./schcat                                         # couverture par jeu
 ./schcat valider test_peppol ../tests/fixtures/test_invalid.xml
+./schcat valider en16931Ubl,peppol ../tests/fixtures/examples/base-example.xml   # une seule lecture
 ./schcat nontraduites peppol_en16931_ubl
 nim c -r tests/test_validation.nim
 nim c -d:detailNonTraduites src/schcat.nim       # une alerte par règle non traduite
@@ -123,6 +124,7 @@ Vérifications :
 | `src/traducteur.nim` | `Expr` → AST Nim, avec un type statique par expression (`Typ`) qui choisit conversions et comparaisons | compilation |
 | `src/regex.nim` | `matches()` : regex analysée à la compilation, mise en correspondance à l'exécution (pas de PCRE) | les deux |
 | `src/decimal.nim` | `xs:decimal` exact sur 64 bits ; débordement ou erreur → « absent », jamais d'exception | exécution |
+| `src/fusion.nim` | Passe sur l'AST traduit : chemins consommés par « existe ? », « combien ? », « la valeur » ou « = » → boucles d'itérateurs, sans `seq` (étape 7) | compilation |
 | `src/rt.nim` | Étapes de chemin, valeur textuelle, comparaisons générales, fonctions de chaîne | exécution |
 
 Le code généré : une proc par règle (découpée par morceaux de 40 assertions
@@ -376,6 +378,105 @@ en 4 s. Compilation complète à froid des 17 jeux : ~5 min (dont 67 s de gcc
 pour Factur-X EXTENDED seul) ; les autres jeux restent à quelques secondes
 côté Nim.
 
+## Étape 7 — moins d'allocations, une seule lecture pour plusieurs jeux
+
+Le profil (callgrind, corpus de 29 factures, EN16931) montrait un tiers du
+temps de validation dans l'allocateur : chaque étape de chemin rendait une
+`seq[Item]`, même quand la seule question était « existe-t-il ? ».
+
+### Fusion des chemins : `src/fusion.nim`
+
+Une passe sur l'AST que produit le traducteur, avant l'écriture du code. Quand
+une chaîne d'étapes n'est consommée que par une question qui ne dépend ni de
+l'ordre ni des doublons (exists, `count()`, la valeur unique de
+`normalize-space()` / `string()` / `xs:decimal()`, une comparaison générale,
+`some`/`every`), elle devient des boucles d'itérateurs imbriquées :
+
+```nim
+# avant : 4 seq allouées
+nonBlanc(d, enfantsNom(d, enfantsNom(d, enfantsNom(d, enfantsNom(d, cs,
+         Sym(41)), Sym(3)), Sym(42)), Sym(43)))
+# après : aucune
+nonBlancPaire(d, paireChemin(d, cs, [Sym(41), Sym(3), Sym(42), Sym(43)]))
+```
+
+- Les étapes enfant consécutives deviennent **un seul itérateur**
+  (`iterChemin`, une pile de 16 niveaux), et le cas courant « départ puis
+  enfants » **un appel de proc** (`existeChemin`, `paireChemin`,
+  `compterChemin`, `comparerChemin`). Le reste (filtres, `//nom`, `//@nom`,
+  union de deux chemins disjoints) passe par les templates `quelque`,
+  `chaque`, `compter`, `unique` de `rt.nim` : le code reste une expression,
+  donc le texte écrit par `nim genere` reste valide.
+- Les itérateurs n'ont **qu'un seul `yield`** : un itérateur inline est
+  recopié dans chaque boucle, et deux `yield` doublaient le corps à chaque
+  niveau d'imbrication. Un premier essai avait ainsi produit 111 Mo de C pour
+  EN16931 (gcc bloqué plus de 10 minutes).
+- Les étapes qui créent des doublons ou dont l'ordre compte (parent, ancêtres,
+  prédicats de position…) gardent la version `seq`.
+
+### Autres gains
+
+- **Variables globales indépendantes du document** (listes de codes
+  `tokenize('AD AE AF …')`) : calculées une fois au chargement, plus à chaque
+  facture ; `some $c in $liste satisfies x = $c` devient une recherche dans une
+  table, comme `contains(' AA AB … ', concat(' ', x, ' '))`. Peppol seul :
+  **196 → 45 µs**.
+- `lire()` (variable globale) est un template : plus de copie de la liste à
+  chaque lecture.
+- Comparaison d'un nœud texte à une chaîne **sans copier** le texte ;
+  `normalize-space()` et `upper-case()` rendent la valeur telle quelle si elle
+  est déjà propre ; enfants de la racine par la chaîne des éléments de même nom.
+- `//@nom` parcourt le tableau plat des attributs, plus tous les éléments.
+
+### Une lecture pour plusieurs jeux
+
+Chaque jeu a ses `Sym`, fixés à sa compilation. `dom.reetiqueter` renumérote un
+document déjà lu pour un autre jeu (copie des tableaux, quelques dizaines de
+noms à convertir) ; `rt.validerJeux` l'utilise :
+
+```sh
+./schcat valider en16931Ubl,peppol facture.xml      # une seule lecture du XML
+```
+
+L'API C accepte aussi `"en16931Ubl,peppol"` (chaque erreur porte alors
+`"set"`). `tests/test_une_lecture.nim` vérifie, sur les 189 factures du
+corpus et des tests Peppol, dans les deux ordres, que le document renuméroté
+donne exactement les erreurs d'une lecture dédiée.
+
+### Vérifications
+
+Tests OpenPEPPOL 766/766 ; différentiel Saxon sur 2 320 mutants : 0 verdict
+différent (mêmes 3 erreurs dynamiques levées par Nim seul qu'à l'étape 6) ;
+France 241 comparaisons, 0 écart ; `nim tests` vert.
+
+### Compilation
+
+Mesurée sur la même machine que l'étape 6 :
+
+| | étape 6 | étape 7 |
+|---|---|---|
+| `nim genere` | ~40 s | ~65 s (la passe de fusion tourne dans la VM) |
+| schcat, 17 jeux, à froid | 177 s | 196 s |
+| C généré, 17 jeux | 73 Mo | 87 Mo |
+| gcc seul, Factur-X EXTENDED | 58 s | 54 s |
+
+### Vitesse
+
+Même machine (VM 2 cœurs) pour toutes les colonnes, mesurée à la fin de
+l'étape 7 (minimum de plusieurs séries) :
+
+| | Nim étape 7 | Nim étape 6 | Go | Rust | Saxon-HE (SaxonC) |
+|---|---|---|---|---|---|
+| base-example, lecture seule | 76 µs | 83 µs | 81 µs | | |
+| base-example, EN16931 (lecture + validation) | **0,26 ms** | 0,39 ms | 1,44 ms | | 3,3 ms |
+| base-example, Peppol (lecture + validation) | **0,12 ms** | 0,32 ms | 0,56 ms | | 3,1 ms |
+| corpus (29 factures), lecture seule | **3,3 ms** | 3,5 ms | | 5,6 ms | |
+| corpus, EN16931 | **10,5 ms** | 16,6 ms | | 11,5 ms | 142 ms |
+| corpus, EN16931 + Peppol | **15,1 ms** | 34,2 ms | | 20,2 ms | 350 ms |
+
+Saxon : XSLT compilé une fois, processus chaud (`scripts/saxonc_ref.py`) ;
+Rust : `cargo bench` (Criterion) ; Go : `go test ./rules -bench`.
+
 ## Et à l'exécution, il faut un XPath ?
 
 Non : il n'y a **aucun moteur XPath** à l'exécution. La macro a déjà traduit
@@ -393,6 +494,5 @@ interprété.
 
 ## Étapes suivantes
 
-7. Moins d'allocations dans les chemins (itérateurs au lieu de `seq[Item]`),
-   une lecture unique pour plusieurs jeux, et un temps de compilation réduit
-   pour Factur-X EXTENDED
+8. Temps de compilation : `nim genere` plus rapide (passe de fusion), et
+   moins de C pour les gros jeux France

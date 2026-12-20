@@ -6,7 +6,7 @@
 ##   schcat doc <jeu> <xml> [n]   charge une facture (DOM compact + interning),
 ##                                affiche des statistiques et le temps moyen
 ##                                de lecture sur n passes
-##   schcat valider <jeu> <xml>   valide une facture avec le code généré
+##   schcat valider <jeu>[,<jeu>…] <xml>   valide une facture (une seule lecture)
 ##   schcat nontraduites <jeu>    ce que le générateur n'a pas su traduire
 ##   schcat jsonl <jeu> <xml>…    une ligne JSON par facture, même format que
 ##                                `schval validate` (pour scripts/compare.py)
@@ -91,36 +91,42 @@ proc commandeDoc(args: seq[string]): int {.raises: [].} =
   0
 
 proc commandeValider(args: seq[string]): int {.raises: [].} =
-  ## schcat valider <jeu> <fichier.xml>
+  ## schcat valider <jeu>[,<jeu>…] <fichier.xml>
+  ## Plusieurs jeux (en16931Ubl,peppol) : une seule lecture du XML.
   if args.len < 3:
-    ecrire("usage : schcat valider <jeu> <fichier.xml>")
+    ecrire("usage : schcat valider <jeu>[,<jeu>…] <fichier.xml>")
     return 2
-  let k = trouverJeu(args[1])
-  if k < 0:
-    ecrire("jeu inconnu : " & args[1])
-    return 2
+  var choisis: seq[Jeu]
+  for nom in args[1].split(','):
+    let k = trouverJeu(nom)
+    if k < 0:
+      ecrire("jeu inconnu : " & nom)
+      return 2
+    choisis.add jeux[k]
   var xml: string
   try: xml = readFile(args[2])
   except IOError as e:
     ecrire("lecture impossible : " & e.msg)
     return 1
-  var noms = jeux[k].interner()
-  let c = chargerDoc(xml, noms)
-  if not c.ok:
-    ecrire("XML invalide : " & c.erreur)
-    return 1
   let t0 = getMonoTime()
-  let erreurs = jeux[k].valider(c.doc, noms)
+  let v = validerJeux(choisis, xml)
   let us = (getMonoTime() - t0).inMicroseconds
-  var fatales = 0
-  for e in erreurs:
-    if e.flag == "fatal": inc fatales
-    ecrire(alignLeft(e.flag, 8) & alignLeft(e.id, 22) & e.chemin)
-    ecrire("        " & e.message)
-  ecrire($erreurs.len & " erreur(s) dont " & $fatales & " fatale(s), en " & $us & " µs")
-  if jeux[k].nonTraduites.len > 0:
-    ecrire("ATTENTION : " & $jeux[k].nonTraduites.len & " assertion(s) non traduite(s), " &
-           "non vérifiée(s) (schcat nontraduites " & jeux[k].nom & ")")
+  if v.erreurXml.len > 0:
+    ecrire("XML invalide : " & v.erreurXml)
+    return 1
+  var fatales, total = 0
+  for k, erreurs in v.erreurs:
+    if choisis.len > 1: ecrire("== " & choisis[k].nom)
+    for e in erreurs:
+      if e.flag == "fatal": inc fatales
+      ecrire(alignLeft(e.flag, 8) & alignLeft(e.id, 22) & e.chemin)
+      ecrire("        " & e.message)
+    total += erreurs.len
+    if choisis[k].nonTraduites.len > 0:
+      ecrire("ATTENTION : " & $choisis[k].nonTraduites.len & " assertion(s) non traduite(s), " &
+             "non vérifiée(s) (schcat nontraduites " & choisis[k].nom & ")")
+  ecrire($total & " erreur(s) dont " & $fatales & " fatale(s), en " & $us &
+         " µs (lecture comprise)")
   (if fatales > 0: 1 else: 0)
 
 proc commandeJsonl(args: seq[string]): int {.raises: [].} =
