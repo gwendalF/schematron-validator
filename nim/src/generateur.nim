@@ -142,7 +142,7 @@ func symDe*(noms: openArray[string], ns: openArray[Liaison], qnom: string): Sym 
 
 # --- Étape 3 : le validateur ------------------------------------------------
 
-macro validateurSchematron*(nom: untyped, chemin: static string): untyped =
+proc genererValidateur(nom: NimNode, chemin: string): NimNode =
   ## Traduit tout le Schematron en code Nim. Génère, pour le jeu `nom` :
   ##
   ##   <nom>Valider*(d: Doc, noms: Interner): seq[Erreur]   la validation
@@ -180,9 +180,12 @@ macro validateurSchematron*(nom: untyped, chemin: static string): untyped =
   var procsGlobales: seq[NimNode]
   for k, v in s.lets:
     try:
-      let t = c.traduire(analyserXPath(v.valeur))
-      let champ = ident("v" & $k & "_" & v.nom.multiReplace(("-", "_"), (".", "_")))
+      let arbre = analyserXPath(v.valeur)
+      let t = c.traduire(arbre)
+      let champ = ident("v" & $k & "_" & identNim(v.nom))
+      let champErr = ident("e" & $k)
       champs.add newIdentDefs(champ, nimType(t.typ))
+      champs.add newIdentDefs(champErr, ident"bool")
       # une petite proc par variable plutôt qu'une énorme fonction de validation
       let nomCalcul = ident($nom & "Globale" & $k)
       let (code, typ) = (t.code, nimType(t.typ))
@@ -192,8 +195,12 @@ macro validateurSchematron*(nom: untyped, chemin: static string): untyped =
           let `c0` = docItem()
           `code`
       calculs.add quote do:
+        erreurXPath = false
         `g`.`champ` = `nomCalcul`(`d`, `noms`, `g`)
-      c.vars.add Var(nom: v.nom, code: newDotExpr(g, champ), typ: t.typ)
+        `g`.`champErr` = erreurXPath
+      c.vars.add Var(nom: v.nom, code: newCall(ident"lire", newDotExpr(g, champ), newDotExpr(g, champErr)),
+                     typ: t.typ,
+                     litteral: (if arbre.kind == eChaine: arbre else: nil))
     except NonSupporte as e:
       # les assertions qui l'utilisent échoueront avec « variable inconnue »
       if defined(detailNonTraduites): warning("$" & v.nom & " : " & e.msg)
@@ -207,7 +214,11 @@ macro validateurSchematron*(nom: untyped, chemin: static string): untyped =
   const TailleMorceau = 40
   let nomInfos = ident($nom & "Infos")
   var infos: seq[InfoAssertion]          # id, flag, message : indexés par k
-  var branches = newSeq[NimNode](s.nbMotifs + 1)    # une chaîne if/elif par motif
+  type Branche = object
+    tous: bool               ## le motif peut viser n'importe quel élément
+    cles: seq[int32]         ## sinon : les Sym possibles de l'élément
+    cond, appel: NimNode
+  var branches = newSeq[seq[Branche]](s.nbMotifs + 1)   # par pattern, dans l'ordre
   for ri, r in s.regles:
     nbAssertions += r.asserts.len
     let nomProc = ident($nom & "Regle" & $ri)
@@ -215,6 +226,7 @@ macro validateurSchematron*(nom: untyped, chemin: static string): untyped =
     c.item = cr
     c.itemSeq = cs
     var condMotif: NimNode
+    var (tous, cles) = (true, newSeq[int32]())
     try:
       condMotif = nil
       for m in MotifsNatifs:
@@ -222,7 +234,9 @@ macro validateurSchematron*(nom: untyped, chemin: static string): untyped =
           condMotif = newCall(ident(m.procNim), d, noms, n)      # écrit à la main
           utilises.add "motif " & r.context
       if condMotif.isNil:
-        condMotif = c.motif(n, analyserXPath(r.context))
+        let arbre = analyserXPath(r.context)
+        condMotif = c.motif(n, arbre)
+        (tous, cles) = c.clesMotif(arbre)
     except NonSupporte as e:
       for a in r.asserts: nonTraduites.add (a.id, "contexte « " & r.context & " » : " & e.msg)
       continue
@@ -241,13 +255,20 @@ macro validateurSchematron*(nom: untyped, chemin: static string): untyped =
     for v in r.lets:
       try:
         let t = c.traduire(analyserXPath(v.valeur))
-        let local = ident("l_" & v.nom.multiReplace(("-", "_"), (".", "_")))
+        let local = ident("l_" & identNim(v.nom))
+        let localErr = ident("e_" & identNim(v.nom))
         let code = t.code
+        # l'erreur dynamique éventuelle de la variable est gardée, et se
+        # propage aux assertions qui la lisent (évaluation paresseuse de Saxon)
         entete.add quote do:
+          erreurXPath = false
           let `local` = `code`
-        c.vars.add Var(nom: v.nom, code: local, typ: t.typ)
+          let `localErr` = erreurXPath
+        c.vars.add Var(nom: v.nom, code: newCall(ident"lire", local, localErr), typ: t.typ)
         params.add newIdentDefs(local, nimType(t.typ))
+        params.add newIdentDefs(localErr, ident"bool")
         args.add local
+        args.add localErr
       except NonSupporte as e:
         if defined(detailNonTraduites): warning("$" & v.nom & " : " & e.msg)
     var tests: seq[NimNode]
@@ -265,7 +286,10 @@ macro validateurSchematron*(nom: untyped, chemin: static string): untyped =
         let k = infos.len
         infos.add InfoAssertion(id: a.id, flag: a.flag, message: a.message)
         tests.add quote do:
-          if `cond`: signaler(`erreurs`, `nomInfos`[`k`], `d`, `noms`, `n`)
+          erreurXPath = false
+          let declenche = `cond`
+          if erreurXPath: signalerDynamique(`erreurs`, `nomInfos`[`k`], `d`, `noms`, `n`)
+          elif declenche: signaler(`erreurs`, `nomInfos`[`k`], `d`, `noms`, `n`)
       except NonSupporte as e:
         nonTraduites.add (a.id, e.msg)
     c.vars.setLen nbVars
@@ -294,15 +318,47 @@ macro validateurSchematron*(nom: untyped, chemin: static string): untyped =
     let nomMotif = ident($nom & "Motif" & $ri)
     result.add quote do:
       proc `nomMotif`(`d`: Doc, `noms`: Interner, `g`: `tGlob`, `n`: Idx): bool {.raises: [].} =
-        `condMotif`
-    if branches[r.motif].isNil: branches[r.motif] = nnkIfStmt.newTree()
-    branches[r.motif].add nnkElifBranch.newTree(newCall(nomMotif, d, noms, g, n), appel)
+        # une erreur dynamique pendant le test d'un motif : « ne correspond pas »
+        erreurXPath = false
+        result = `condMotif`
+        if erreurXPath:
+          erreurXPath = false
+          result = false
+    branches[r.motif].add Branche(tous: tous, cles: cles,
+                                  cond: newCall(nomMotif, d, noms, g, n), appel: appel)
   c.itemSeq = nil
 
   # 3) La validation : variables globales, puis une passe sur les éléments.
+  # Pour chaque pattern : un `case` sur le Sym de l'élément saute directement
+  # aux règles possibles ; dans chaque branche, les règles restent dans leur
+  # ordre (la première qui correspond s'applique), génériques comprises.
   var parElement = newStmtList()
-  for b in branches:
-    if not b.isNil: parElement.add b
+  let symElement = newCall(ident"int32", newDotExpr(nnkBracketExpr.newTree(
+    newDotExpr(d, ident"noeuds"), n), ident"nom"))
+  proc chaine(bs: seq[Branche]): NimNode =
+    if bs.len == 0: return nnkDiscardStmt.newTree(newEmptyNode())
+    result = nnkIfStmt.newTree()
+    for b in bs: result.add nnkElifBranch.newTree(b.cond, b.appel)
+  for bs in branches:
+    if bs.len == 0: continue
+    var touteCles: seq[int32]
+    for b in bs:
+      for k in b.cles:
+        if k notin touteCles: touteCles.add k
+    if touteCles.len == 0:
+      parElement.add chaine(bs)
+      continue
+    var leCase = nnkCaseStmt.newTree(symElement)
+    for k in touteCles:
+      var choisies: seq[Branche]
+      for b in bs:
+        if b.tous or k in b.cles: choisies.add b
+      leCase.add nnkOfBranch.newTree(newLit(k), chaine(choisies))
+    var generiques: seq[Branche]
+    for b in bs:
+      if b.tous: generiques.add b
+    leCase.add nnkElse.newTree(chaine(generiques))
+    parElement.add leCase
   if parElement.len == 0: parElement.add nnkDiscardStmt.newTree(newEmptyNode())
   let nomValider = ident($nom & "Valider")
   result.add quote do:
@@ -316,6 +372,7 @@ macro validateurSchematron*(nom: untyped, chemin: static string): untyped =
       `erreurs`
 
   # 4) Les constantes, maintenant que la liste des noms est complète.
+  let nomBase = ident($nom & "Base")
   let (nomNoms, nomUris, nomInterner, nomNT, nomNb) = (ident($nom & "Noms"),
     ident($nom & "Uris"), ident($nom & "Interner"), ident($nom & "NonTraduites"),
     ident($nom & "NbAssertions"))
@@ -331,7 +388,8 @@ macro validateurSchematron*(nom: untyped, chemin: static string): untyped =
     const `nomUris`* = `litUris`
     const `nomNT`*: seq[(string, string)] = `litNT`
     const `nomNb`* = `nbAssertions`
-    proc `nomInterner`*(): Interner {.raises: [].} = initInterner(`nomNoms`, `nomUris`)
+    let `nomBase` = nouvelleBase(`nomNoms`, `nomUris`)    # construite une fois
+    proc `nomInterner`*(): Interner {.raises: [].} = depuisBase(`nomBase`)
   result.add genererCatalogue(nom, s)
   let (nomJeu, nomTexte, nomRegles, nomChercher) = (ident($nom & "Jeu"), $nom,
     ident($nom & "Regles"), ident($nom & "Chercher"))
@@ -353,3 +411,55 @@ macro validateurSchematron*(nom: untyped, chemin: static string): untyped =
     for (id, raison) in nonTraduites: warning(id & " : " & raison)
   if defined(voirGenere):
     echo result.repr
+
+macro validateurSchematron*(nom: untyped, chemin: static string): untyped =
+  ## Traduit tout le Schematron en code Nim, directement dans la compilation.
+  ## Génère, pour le jeu `nom` :
+  ##
+  ##   <nom>Valider*(d: Doc, noms: Interner): seq[Erreur]   la validation
+  ##   <nom>Interner*(): Interner        à utiliser pour charger le document
+  ##   <nom>NonTraduites*: seq[(id, raison)]   ce qui n'a PAS été traduit
+  ##   <nom>Jeu*: Jeu                    tout cela réuni
+  genererValidateur(nom, chemin)
+
+func nettoyerGensym(s: string): string =
+  ## Rend le texte valide ET reproductible. `quote`/`genSym` créent des
+  ## symboles uniques que `repr` écrit « x`gensym12 » (pas du Nim valide) ou
+  ## « x_587252065 », avec des numéros internes au compilateur qui changent
+  ## d'une compilation à l'autre. On les renumérote dans l'ordre d'apparition :
+  ## « x_g1 », « r_g2 »… — même sortie quel que soit le programme appelant.
+  const marque = "`gensym"
+  var numeros: seq[string]          # numéro d'origine -> position = nouveau numéro
+  proc renumeroter(n: string): string =
+    var k = numeros.find(n)
+    if k < 0: (numeros.add n; k = numeros.high)
+    "_g" & $(k + 1)
+  var i = 0
+  while i < s.len:
+    if s[i] == '`' and i + marque.len <= s.len and s[i ..< i + marque.len] == marque:
+      var j = i + marque.len
+      while j < s.len and s[j] in {'0'..'9'}: inc j
+      result.add renumeroter("g" & s[i + marque.len ..< j])
+      i = j
+    elif s[i] == '_' and i > 0 and s[i - 1] in {'a'..'z', 'A'..'Z', '0'..'9'}:
+      # « nom_587252065 » : au moins 6 chiffres puis fin d'identifiant
+      var j = i + 1
+      while j < s.len and s[j] in {'0'..'9'}: inc j
+      if j - i - 1 >= 6 and (j >= s.len or s[j] notin {'a'..'z', 'A'..'Z', '0'..'9', '_'}):
+        result.add renumeroter("s" & s[i + 1 ..< j])
+        i = j
+      else:
+        result.add s[i]
+        inc i
+    else:
+      result.add s[i]
+      inc i
+
+macro sourceSchematron*(nom: untyped, chemin: static string, cheminDepuisSortie: static string): string =
+  ## Même traduction, rendue sous forme de TEXTE Nim : c'est la première
+  ## passe de outils/generer.nim, qui l'écrit dans genere/<jeu>.nim. Le code
+  ## qui importe ce fichier n'exécute plus aucune macro.
+  let code = genererValidateur(nom, chemin)
+  newLit("## Généré par outils/generer.nim depuis " & cheminDepuisSortie &
+         " : ne pas modifier.\n## Pour régénérer : nim c -r outils/generer.nim\n" &
+         "import ../src/[rt, natif]\nexport rt, natif\n\n" & nettoyerGensym(code.repr) & "\n")

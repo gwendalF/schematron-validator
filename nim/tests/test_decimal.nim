@@ -1,5 +1,5 @@
 ## nim c -r tests/test_decimal.nim
-import std/unittest
+import std/[unittest, random]
 import ../src/decimal
 
 suite "décimal exact":
@@ -30,3 +30,22 @@ suite "décimal exact":
     check not (decimalDe(1) / decimalDe(0)).ok
     check not (decimalDe(high(int64)) + decimalDe(1)).ok
     check not (decimalDe(high(int64)) * decimalDe(2)).ok
+
+  test "fuzz : aucune opération ne lève ni ne plante":
+    # valeurs extrêmes (échelles 0 et 18, bornes de int64) mélangées au hasard
+    var r = initRand(2026)
+    var vals = @[Absent, decimalDe(0), decimalDe(1), decimalDe(-1),
+                 decimalDe(high(int64)), decimalDe(low(int64) + 1),
+                 decimalDe(high(int64), 18), decimalDe(-high(int64), 18),
+                 decimalDe(1, 18), decimalDe(7, 9), parseDec("0.000000000000000001")]
+    for _ in 1 .. 200:
+      vals.add decimalDe(r.rand(int64.high) - r.rand(int64.high), r.rand(0 .. 18))
+    var n = 0
+    for a in vals:
+      for b in vals:
+        discard a + b; discard a - b; discard a * b; discard a / b
+        discard modulo(a, b); discard divEntiere(a, b); discard arrondi(a)
+        discard absolu(a); discard tronque(a); discard $a
+        if a.ok and b.ok: discard cmpDec(a, b)
+        inc n
+    check n > 40000

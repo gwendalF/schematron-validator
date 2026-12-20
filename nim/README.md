@@ -23,6 +23,8 @@ des trois fichiers dans la VM de Nim prend environ 3 s de compilation.
 
 ```sh
 cd nim
+nim genere                                 # une fois (et si un .sch ou src/ change)
+nim tests                                  # toutes les suites
 nim c -d:release -o:schcat src/schcat.nim
 ./schcat                                   # résumé
 ./schcat test_peppol                       # liste
@@ -43,6 +45,8 @@ nim c -d:voirGenere src/schcat.nim         # affiche l'AST généré
 | `src/generateur.nim` | La macro : modèle → AST. Pas de logique de lecture ici. |
 | `src/interning.nim` | `Sym` et l'interner (étape 2). |
 | `src/dom.nim` | DOM compact et sa lecture, sans exception (étape 2). |
+| `outils/generer.nim`, `genere/` | Deux passes : le code généré écrit dans des fichiers (étape 5). |
+| `bibliotheque/` | `libschval.so` (API C) et un client Nim (étape 5). |
 | `src/natif.nim` | Ce qui est écrit à la main : assertions, motifs et fonctions natives (étape 4). |
 | `jeux/*.nim` | Un module par Schematron ; `jeux/tous.nim` les réunit (étape 4). |
 | `src/schcat.nim` | Outil en ligne de commande : catalogues, `doc`, `valider`, `nontraduites`. |
@@ -250,6 +254,80 @@ Nim, lui, ré-exécute toutes les macros à chaque compilation. Pour développer
 `config.nims` relève aussi la limite d'itérations de la VM : lire la liste de
 codes Factur-X (266 Ko) à la compilation la dépasse.
 
+## Étape 5 — tests officiels, différentiel Saxon, deux passes, vitesse
+
+### Justesse
+
+| Test | Résultat |
+|---|---|
+| Tests unitaires OpenPEPPOL (`tests/test_peppol_unit.nim`, 766 attentes) | 744 réussies, 22 sur des règles non traduites, **0 échec** |
+| Différentiel contre Saxon-HE, 2 320 factures mutées (`scripts/differentiel.sh`) | EN16931 et Peppol : **0 écart de verdict** |
+| France contre Saxon (`tests/test_france.nim`) | 241 comparaisons, 0 écart |
+| Fuzz du lecteur XML (20 000 factures abîmées) et du décimal | aucun crash |
+
+Ces tests ont trouvé de vrais bugs : un débordement dans la division décimale
+(crash), `string(number(x))` qui doit valoir `NaN`, `$` en regex,
+`sum()` sur un chemin dont certains nœuds manquent, et surtout les **erreurs
+dynamiques** :
+
+**Erreurs dynamiques XPath, comme Saxon.** Quand XPath 2.0 lèverait une erreur
+(`concat()` sur deux nœuds, `xs:decimal('abc')`, date invalide…), le runtime
+lève un drapeau (`erreurXPath`). Dans un motif, l'erreur vaut « ne correspond
+pas » (comme Saxon) ; dans une assertion, elle est signalée avec le flag
+`erreur-dynamique` au lieu de donner un résultat faux en silence ; une
+variable en erreur propage son erreur là où elle est lue (évaluation
+paresseuse de Saxon). Sur les mutants, Nim et Saxon tombent en erreur sur les
+mêmes 761 factures ; il reste 25 cas où seul l'un des deux le fait (opérations
+sur des séquences de plusieurs valeurs).
+
+### Deux passes : `nim genere`
+
+`outils/generer.nim` exécute les macros **une fois** et écrit le code dans
+`genere/<jeu>.nim` (14 Mo, non versionnés : `nim genere`, ~35 s). Le texte est
+reproductible : les symboles internes du compilateur sont renumérotés.
+`tests/test_genere.nim` vérifie que `genere/` est à jour.
+
+Ce que ça change, mesuré : la traduction n'était pas le gros du coût. Après
+génération, Nim doit encore analyser les 14 Mo de code à chaque compilation
+(~40 s, Nim n'a pas de compilation incrémentale). D'où la bibliothèque :
+
+**`libschval.so`** (`nim lib`, une fois, ~2 min) : tous les jeux derrière une
+API C minimale (`schval_valider(jeu, xml, longueur)` → JSON). Un programme qui
+l'utilise (`bibliotheque/client.nim`) se recompile en **1,3 s**, quel que soit
+le nombre de jeux. Go pourrait l'appeler via cgo.
+
+### Vitesse
+
+Même machine (VM 2 cœurs), mêmes protocoles que les benchmarks du dépôt :
+
+| | Nim | Go | Rust | Saxon-HE (SaxonC) |
+|---|---|---|---|---|
+| base-example, lecture seule | 75 µs | 84 µs | | |
+| base-example, EN16931 (lecture + validation) | **0,34 ms** | 1,35 ms | | 3,6 ms |
+| base-example, Peppol | **0,29 ms** | 0,49 ms | | 2,9 ms |
+| corpus (29 factures), lecture seule | **3,7 ms** | | 7,4 ms | |
+| corpus, EN16931 | **13,5 ms** | | 15,4 ms | |
+| corpus, EN16931 + Peppol | 29,1 ms* | | 24,4 ms | |
+
+\* Nim lit chaque facture deux fois (chaque jeu a sa numérotation de noms).
+Couverture différente : Nim vérifie 97 % des assertions (les autres sont
+listées), Go et Rust toutes.
+
+D'où venait la lenteur (profil callgrind), et ce qui a été fait :
+
+- **regex** : la regex, rangée en `const`, était reconstruite à chaque appel,
+  et le moteur à retour arrière allouait des closures → `let` globales et
+  **machine de Pike** compilée à la compilation (linéaire, sans allocation) ;
+- **`//nom`** : liste de tous les descendants puis filtre → chaîne des
+  éléments de même nom dans le DOM, et fin de sous-arbre pour `.//`;
+- **interner** : 113 noms re-hachés par document → base partagée, gratuite ;
+- **répartition des règles** : un `case` sur le `Sym` de l'élément ;
+- **lecteur XML maison** à la place de `std/parsexml` (pas de flux ni
+  d'événements, cache de noms sans allocation, `memchr` sur les textes) ;
+- `not(normalize-space(x))` et `normalize-space(x) != ''` **sans construire la
+  chaîne** : la règle Peppol `//*[not(*) and not(normalize-space())]` copiait
+  deux fois les 3 Mo de la pièce jointe d'une facture (20 ms → 0,35 ms).
+
 ## Et à l'exécution, il faut un XPath ?
 
 Non : il n'y a **aucun moteur XPath** à l'exécution. La macro a déjà traduit
@@ -267,8 +345,6 @@ interprété.
 
 ## Étapes suivantes
 
-5. Tests unitaires officiels OpenPEPPOL (`rules/unit-UBL-*`) et test
-   différentiel sur factures mutées, comme pour Rust et Go
-6. Benchmark dans le même protocole que `bench-go` / `bench-saxon` (la
-   validation fait encore beaucoup d'allocations), avec un lecteur XML
-   maison si la lecture pèse trop
+6. Moins d'allocations dans les chemins (itérateurs au lieu de `seq[Item]`),
+   une lecture unique pour plusieurs jeux, et les constructions restantes
+   (`for … return`, `string-to-codepoints()`…)

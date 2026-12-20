@@ -1,5 +1,5 @@
 ## nim c -r tests/test_dom.nim   (depuis nim/)
-import std/[unittest, os, strutils]
+import std/[unittest, os, strutils, random]
 import ../src/[generateur, dom]
 
 nomsSchematron(peppol, "../../schematron/peppol_en16931_ubl.sch")
@@ -71,3 +71,23 @@ suite "DOM compact":
       var it = peppolInterner()
       if chargerDoc(xml[0 ..< fin], it).ok: inc acceptees
     check acceptees == 0          # un document coupé n'est jamais « valide »
+
+  test "fuzz du lecteur : 20 000 factures abîmées, jamais de crash":
+    # compilé sans -d:release : chaque accès hors bornes lèverait un Defect
+    let base = readFile("../tests/fixtures/examples/base-example.xml")
+    var r = initRand(42)
+    const pieges = ["<", ">", "&", "&amp", "&#x;", "&#99999999;", "\"", "'", "/>",
+                    "</", "<!--", "]]>", "<![CDATA[", "<?", "xmlns:a=\"\"", "=", "\0", "\xFF"]
+    var acceptees = 0
+    for k in 1 .. 20_000:
+      var x = base
+      for _ in 0 .. r.rand(3):
+        let p = r.rand(x.len)
+        case r.rand(3)
+        of 0: x.insert(pieges[r.rand(pieges.high)], p)
+        of 1: (if p < x.len: x.delete(p .. min(x.high, p + r.rand(20))))
+        of 2: (if p < x.len: x[p] = char(r.rand(255)))
+        else: x.setLen(p)
+      var noms = peppolInterner()
+      if chargerDoc(x, noms).ok: inc acceptees
+    check acceptees < 20_000      # la plupart sont refusées, sans planter

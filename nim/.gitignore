@@ -5,4 +5,11 @@
 !/tests/*.nim
 /jeux/*
 !/jeux/*.nim
+/outils/*
+!/outils/*.nim
+/bibliotheque/*
+!/bibliotheque/*.nim
+# code généré (14 Mo) : nim genere
+/genere/*
+!/genere/tous.nim
 nimcache/

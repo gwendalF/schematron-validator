@@ -50,6 +50,7 @@ const
     FonctionNative(nom: "u:mod11", procNim: "verifMod11", params: @["chaine"], retour: "bool"),
     FonctionNative(nom: "u:mod97-0208", procNim: "verifMod97Be", params: @["chaine"], retour: "bool"),
     FonctionNative(nom: "u:abn", procNim: "verifAbn", params: @["chaine"], retour: "bool"),
+    FonctionNative(nom: "u:checkSEOrgnr", procNim: "verifOrgnrSuedois", params: @["chaine"], retour: "bool"),
   ]
 
 # --- Aides pour écrire une assertion native -----------------------------------
@@ -74,19 +75,24 @@ proc attribut*(d: Doc, noms: Interner, items: seq[Item], nom: string): string {.
 
 # --- Assertions natives ---------------------------------------------------------
 
-proc peppolCommonR049*(d: Doc, noms: Interner, c: Item): bool {.raises: [].} =
-  ## PEPPOL-COMMON-R049 (contexte : identifiant avec schemeID = 0007, numéro
-  ## d'organisation suédois) : 10 chiffres, clé de Luhn. Le XPath d'origine
-  ## utilise number() sur une séquence et u:checkSEOrgnr (XSLT avec xsl:choose).
-  let v = normaliserEspaces(chaineDe(d, c))
-  if v.len != 10: return false
+func verifOrgnrSuedois*(v: string): bool {.raises: [].} =
+  ## u:checkSEOrgnr : numéro d'organisation suédois, clé de Luhn (le XSLT
+  ## d'origine utilise xsl:choose, hors du sous-ensemble traduit).
+  if v.len == 0: return false
   var somme = 0
   for k, ch in v:
     if ch notin {'0'..'9'}: return false
-    var x = (ord(ch) - ord('0')) * (if k mod 2 == 0: 2 else: 1)
+    var x = (ord(ch) - ord('0')) * (if (v.len - 1 - k) mod 2 == 1: 2 else: 1)
     if x > 9: x -= 9
     somme += x
   somme mod 10 == 0
+
+proc peppolCommonR049*(d: Doc, noms: Interner, c: Item): bool {.raises: [].} =
+  ## PEPPOL-COMMON-R049 (contexte : identifiant avec schemeID = 0007) :
+  ## exemple d'assertion native. Même sens que le XPath d'origine :
+  ## 10 caractères, numériques, clé de Luhn.
+  let v = normaliserEspaces(chaineDe(d, c))
+  v.len == 10 and verifOrgnrSuedois(v)
 
 # --- Fonctions XSLT natives -----------------------------------------------------
 

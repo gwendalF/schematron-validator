@@ -23,9 +23,19 @@ type
     fils*: seq[int]            ## rSuite, rChoix (alternatives), rRepete (1 fils)
     min*, max*: int            ## rRepete ; max = -1 : illimité
 
+  InstrKind* = enum
+    iClasse, iDebut, iFin, iSaut, iChoix, iFini
+
+  Instr* = object
+    ## Une instruction de la machine de Pike (voir `correspond`).
+    kind*: InstrKind
+    classe*: Ensemble
+    x*, y*: int                ## cibles de iSaut (x) et iChoix (x, y)
+
   Regex* = object
     noeuds*: seq[RNoeud]
     racine*: int
+    prog*: seq[Instr]          ## le même motif, compilé pour `correspond`
 
   Analyse = object
     src: string
@@ -160,12 +170,57 @@ proc choix(a: var Analyse): int =
   if alternatives.len == 1: alternatives[0]
   else: a.ajouter RNoeud(kind: rChoix, fils: alternatives)
 
+proc emettre(re: Regex, n: int, p: var seq[Instr]) {.raises: [ValueError].} =
+  ## Arbre -> instructions (construction de Thompson). Les répétitions
+  ## comptées {n,m} sont déroulées.
+  let nd = re.noeuds[n]
+  case nd.kind
+  of rClasse: p.add Instr(kind: iClasse, classe: nd.classe)
+  of rDebut: p.add Instr(kind: iDebut)
+  of rFin: p.add Instr(kind: iFin)
+  of rSuite:
+    for f in nd.fils: emettre(re, f, p)
+  of rChoix:
+    # choix L1, L2 ; L1: a ; saut fin ; L2: b ; saut fin …
+    var sauts: seq[int]
+    for k, f in nd.fils:
+      if k < nd.fils.high:
+        let c = p.len
+        p.add Instr(kind: iChoix, x: c + 1)
+        emettre(re, f, p)
+        sauts.add p.len
+        p.add Instr(kind: iSaut)
+        p[c].y = p.len
+      else:
+        emettre(re, f, p)
+    for s in sauts: p[s].x = p.len
+  of rRepete:
+    if p.len > 20000: raise newException(ValueError, "expression trop longue")
+    let f = nd.fils[0]
+    for _ in 1 .. nd.min: emettre(re, f, p)
+    if nd.max < 0:
+      # boucle : L: choix corps, fin ; corps ; saut L
+      let l = p.len
+      p.add Instr(kind: iChoix, x: l + 1)
+      emettre(re, f, p)
+      p.add Instr(kind: iSaut, x: l)
+      p[l].y = p.len
+    else:
+      var choix: seq[int]
+      for _ in nd.min + 1 .. nd.max:
+        choix.add p.len
+        p.add Instr(kind: iChoix, x: p.len + 1)
+        emettre(re, f, p)
+      for c in choix: p[c].y = p.len
+
 proc compilerRegex*(src: string): Regex {.raises: [ValueError].} =
   ## Analyse ; lève ValueError (donc une règle « non traduite ») si
   ## l'expression sort du sous-ensemble.
   var a = Analyse(src: src)
   a.re.racine = choix(a)
   if a.i != src.len: raise newException(ValueError, "fin d'expression inattendue")
+  emettre(a.re, a.re.racine, a.re.prog)
+  a.re.prog.add Instr(kind: iFini)
   a.re
 
 # --- exécution ----------------------------------------------------------------
@@ -182,7 +237,7 @@ proc essayer(re: Regex, n: int, s: string, pos: int, k: Cont): bool {.raises: []
   of rDebut:
     pos == 0 and k(pos)
   of rFin:
-    (pos == s.len or (pos == s.len - 1 and s[pos] == '\n')) and k(pos)
+    pos == s.len and k(pos)          # XPath : $ = fin de chaîne (pas de mode multiligne)
   of rSuite:
     proc depuis(i: int, p: int): bool {.raises: [].} =
       if i == nd.fils.len: k(p)
@@ -202,22 +257,98 @@ proc essayer(re: Regex, n: int, s: string, pos: int, k: Cont): bool {.raises: []
       compte >= nd.min and k(p)
     boucle(0, pos)
 
+var
+  # tampons réutilisés d'un appel à l'autre (pas d'allocation par appel) ;
+  # les marques ne font que croître, donc une ancienne marque n'est jamais
+  # confondue avec une nouvelle
+  tamponVu {.threadvar.}: seq[int]
+  tamponA {.threadvar.}, tamponB {.threadvar.}: seq[int]
+  marqueGlobale {.threadvar.}: int
+
+proc ajouterFil(re: Regex, liste: var seq[int], vu: var seq[int], marque: int,
+                pc: int, pos, longueur: int) {.raises: [].} =
+  ## Ajoute le fil `pc` (et ce qu'il atteint sans consommer de caractère).
+  if pc < 0 or pc >= re.prog.len or vu[pc] == marque: return
+  vu[pc] = marque
+  let ins = re.prog[pc]
+  case ins.kind
+  of iSaut: ajouterFil(re, liste, vu, marque, ins.x, pos, longueur)
+  of iChoix:
+    ajouterFil(re, liste, vu, marque, ins.x, pos, longueur)
+    ajouterFil(re, liste, vu, marque, ins.y, pos, longueur)
+  of iDebut:
+    if pos == 0: ajouterFil(re, liste, vu, marque, pc + 1, pos, longueur)
+  of iFin:
+    if pos == longueur: ajouterFil(re, liste, vu, marque, pc + 1, pos, longueur)
+  of iClasse, iFini: liste.add pc
+
 proc correspond*(re: Regex, s: string): bool {.raises: [].} =
   ## Sémantique de matches() : vrai si l'expression trouve une
-  ## correspondance n'importe où dans s (les ancres ^ $ restreignent).
-  for debut in 0 .. s.len:
-    if essayer(re, re.racine, s, debut, proc (p: int): bool {.raises: [].} = true):
-      return true
+  ## correspondance n'importe où dans s. Machine de Pike : tous les chemins
+  ## avancent ensemble, en temps linéaire, sans retour arrière ni closure.
+  if re.prog.len == 0: return false
+  template vu: untyped = tamponVu
+  template courants: untyped = tamponA
+  template suivants: untyped = tamponB
+  if vu.len < re.prog.len: vu.setLen re.prog.len
+  courants.setLen 0
+  template marque: untyped = marqueGlobale
+  for pos in 0 .. s.len:
+    inc marque
+    # une correspondance peut commencer à chaque position : on ajoute le début
+    ajouterFil(re, courants, vu, marque, 0, pos, s.len)
+    # dédoublonnage : les fils déjà présents gardent leur marque
+    suivants.setLen 0
+    inc marque
+    for pc in courants:
+      let ins = re.prog[pc]
+      case ins.kind
+      of iFini: return true
+      of iClasse:
+        if pos < s.len and s[pos] in ins.classe:
+          ajouterFil(re, suivants, vu, marque, pc + 1, pos + 1, s.len)
+      else: discard
+    swap(courants, suivants)
+  for pc in courants:
+    if re.prog[pc].kind == iFini: return true
   false
 
-proc finDeCorrespondance*(re: Regex, s: string, debut: int): int {.raises: [].} =
-  ## Fin de la première correspondance (gloutonne) qui commence en `debut`,
-  ## ou -1. Sert à tokenize() et replace().
+proc finRetourArriere*(re: Regex, s: string, debut: int): int {.raises: [].} =
+  ## Ancienne mise en correspondance (retour arrière, closures), gardée comme
+  ## oracle pour les tests : fin de la première correspondance en `debut`, ou -1.
   var fin = -1
   if essayer(re, re.racine, s, debut, proc (p: int): bool {.raises: [].} = (fin = p; true)):
     fin
   else:
     -1
+
+proc finDeCorrespondance*(re: Regex, s: string, debut: int): int {.raises: [].} =
+  ## Fin de la plus longue correspondance qui commence en `debut`, ou -1
+  ## (machine de Pike, sans closure). Sert à tokenize() et replace().
+  if re.prog.len == 0: return -1
+  template vu: untyped = tamponVu
+  template courants: untyped = tamponA
+  template suivants: untyped = tamponB
+  if vu.len < re.prog.len: vu.setLen re.prog.len
+  courants.setLen 0
+  template marque: untyped = marqueGlobale
+  inc marque
+  result = -1
+  ajouterFil(re, courants, vu, marque, 0, debut, s.len)
+  var pos = debut
+  while courants.len > 0:
+    suivants.setLen 0
+    inc marque
+    for pc in courants:
+      let ins = re.prog[pc]
+      case ins.kind
+      of iFini: result = pos                       # on garde la plus longue
+      of iClasse:
+        if pos < s.len and s[pos] in ins.classe:
+          ajouterFil(re, suivants, vu, marque, pc + 1, pos + 1, s.len)
+      else: discard
+    swap(courants, suivants)
+    inc pos
 
 proc decouperRegex*(re: Regex, s: string): seq[string] {.raises: [].} =
   ## tokenize(s, motif)
