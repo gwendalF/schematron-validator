@@ -81,7 +81,7 @@ proc lireSchematron*(xml, nomFichier: string): Schematron {.raises: [ValueError]
       break
     else:
       discard
-  # `close` hérite d'un effet `raises: [Exception]` des streams génériques :
-  # on le confine ici pour que la signature reste honnête.
+  # `close` peut lever IOError ou OSError (fermeture du stream) : on n'a plus rien à
+  # lire, on l'ignore ici pour que la signature reste honnête.
   try: p.close()
-  except Exception: discard
+  except IOError, OSError: discard
