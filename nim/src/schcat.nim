@@ -6,6 +6,8 @@
 ##   schcat doc <jeu> <xml> [n]   charge une facture (DOM compact + interning),
 ##                                affiche des statistiques et le temps moyen
 ##                                de lecture sur n passes
+##   schcat valider <jeu> <xml>   valide une facture avec le code généré
+##   schcat nontraduites <jeu>    ce que le générateur n'a pas su traduire
 ##
 ## Aucune exception ne s'échappe : le compilateur le vérifie avec
 ## `{.raises: [].}` sur `principal`.
@@ -16,20 +18,26 @@ import generateur, dom
 catalogueSchematron(test, "../../schematron/test_peppol.sch")
 catalogueSchematron(peppol, "../../schematron/peppol_en16931_ubl.sch")
 catalogueSchematron(en16931, "../../schematron/en16931_ubl.sch")
-nomsSchematron(test, "../../schematron/test_peppol.sch")
-nomsSchematron(peppol, "../../schematron/peppol_en16931_ubl.sch")
-nomsSchematron(en16931, "../../schematron/en16931_ubl.sch")
+validateurSchematron(test, "../../schematron/test_peppol.sch")
+validateurSchematron(peppol, "../../schematron/peppol_en16931_ubl.sch")
+validateurSchematron(en16931, "../../schematron/en16931_ubl.sch")
 
 type Jeu = object
   nom: string
   regles: seq[RegleInfo]
   chercher: proc (id: string): int {.nimcall, raises: [].}
   interner: proc (): Interner {.nimcall, raises: [].}
+  valider: proc (d: Doc, noms: Interner): seq[Erreur] {.nimcall, raises: [].}
+  nonTraduites: seq[(string, string)]
+  nbAssertions: int
 
 let jeux = [
-  Jeu(nom: "test_peppol", regles: testRegles, chercher: testChercher, interner: testInterner),
-  Jeu(nom: "peppol_en16931_ubl", regles: peppolRegles, chercher: peppolChercher, interner: peppolInterner),
-  Jeu(nom: "en16931_ubl", regles: en16931Regles, chercher: en16931Chercher, interner: en16931Interner),
+  Jeu(nom: "test_peppol", regles: testRegles, chercher: testChercher, interner: testInterner,
+      valider: testValider, nonTraduites: testNonTraduites, nbAssertions: testNbAssertions),
+  Jeu(nom: "peppol_en16931_ubl", regles: peppolRegles, chercher: peppolChercher, interner: peppolInterner,
+      valider: peppolValider, nonTraduites: peppolNonTraduites, nbAssertions: peppolNbAssertions),
+  Jeu(nom: "en16931_ubl", regles: en16931Regles, chercher: en16931Chercher, interner: en16931Interner,
+      valider: en16931Valider, nonTraduites: en16931NonTraduites, nbAssertions: en16931NbAssertions),
 ]
 
 proc ecrire(s: string) {.raises: [].} =
@@ -102,12 +110,55 @@ proc commandeDoc(args: seq[string]): int {.raises: [].} =
   if total == 0: return 1
   0
 
+proc commandeValider(args: seq[string]): int {.raises: [].} =
+  ## schcat valider <jeu> <fichier.xml>
+  if args.len < 3:
+    ecrire("usage : schcat valider <jeu> <fichier.xml>")
+    return 2
+  let k = trouverJeu(args[1])
+  if k < 0:
+    ecrire("jeu inconnu : " & args[1])
+    return 2
+  var xml: string
+  try: xml = readFile(args[2])
+  except IOError as e:
+    ecrire("lecture impossible : " & e.msg)
+    return 1
+  var noms = jeux[k].interner()
+  let c = chargerDoc(xml, noms)
+  if not c.ok:
+    ecrire("XML invalide : " & c.erreur)
+    return 1
+  let t0 = getMonoTime()
+  let erreurs = jeux[k].valider(c.doc, noms)
+  let us = (getMonoTime() - t0).inMicroseconds
+  var fatales = 0
+  for e in erreurs:
+    if e.flag == "fatal": inc fatales
+    ecrire(alignLeft(e.flag, 8) & alignLeft(e.id, 22) & e.chemin)
+    ecrire("        " & e.message)
+  ecrire($erreurs.len & " erreur(s) dont " & $fatales & " fatale(s), en " & $us & " µs")
+  if jeux[k].nonTraduites.len > 0:
+    ecrire("ATTENTION : " & $jeux[k].nonTraduites.len & " assertion(s) non traduite(s), " &
+           "non vérifiée(s) (schcat nontraduites " & jeux[k].nom & ")")
+  (if fatales > 0: 1 else: 0)
+
 proc principal(args: seq[string]): int {.raises: [].} =
   if args.len > 0 and args[0] == "doc":
     return commandeDoc(args)
+  if args.len > 0 and args[0] == "valider":
+    return commandeValider(args)
+  if args.len == 2 and args[0] == "nontraduites":
+    let k = trouverJeu(args[1])
+    if k < 0:
+      ecrire("jeu inconnu : " & args[1])
+      return 2
+    for (id, raison) in jeux[k].nonTraduites: ecrire(alignLeft(id, 22) & raison)
+    return 0
   if args.len == 0:
     for j in jeux:
-      ecrire(alignLeft(j.nom, 22) & $j.regles.len & " assertions")
+      ecrire(alignLeft(j.nom, 22) & align($j.regles.len, 4) & " assertions, " &
+             align($(j.nbAssertions - j.nonTraduites.len), 4) & " traduites")
     return 0
   var trouve = -1
   for i, j in jeux:

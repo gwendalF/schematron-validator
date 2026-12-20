@@ -12,9 +12,9 @@
 ##     ...
 ##     else: -1
 
-import std/macros
-import modele, interning
-export modele, interning
+import std/[macros, strutils]
+import modele, interning, xpath, traducteur, rt
+export modele, interning, rt
 
 type
   RegleInfo* = object
@@ -143,3 +143,179 @@ func symDe*(noms: openArray[string], ns: openArray[Liaison], qnom: string): Sym 
   for k, n in noms:
     if n == r[0]: return Sym(k.int32)
   SymAucun
+
+# --- Étape 3 : le validateur ------------------------------------------------
+
+macro validateurSchematron*(nom: untyped, chemin: static string): untyped =
+  ## Traduit tout le Schematron en code Nim. Génère, pour le jeu `nom` :
+  ##
+  ##   <nom>Valider*(d: Doc, noms: Interner): seq[Erreur]   la validation
+  ##   <nom>Interner*(): Interner        à utiliser pour charger le document
+  ##   <nom>NonTraduites*: seq[(id, raison)]   ce qui n'a PAS été traduit
+  ##   <nom>NbAssertions*: int
+  ##
+  ## Une proc par règle (le compilateur C digère mieux beaucoup de petites
+  ## procs qu'une énorme), et une boucle unique sur les éléments du document.
+  let s = lireSchematron(staticRead(chemin), chemin)
+  let (d, noms, g, n, erreurs) = (ident"d", ident"noms", ident"g", ident"n", ident"erreurs")
+  var c = Ctx(ns: s.ns, noms: nomsCites(s), d: d, it: noms)
+  for l in s.ns:
+    if l.uri notin c.uris: c.uris.add l.uri
+
+  var nonTraduites: seq[(string, string)]
+  var nbAssertions = 0
+  let tGlob = ident($nom & "Globales")
+  result = newStmtList()
+
+  # 1) Variables globales : un champ de `<nom>Globales` chacune, calculées une
+  #    fois par document, avec le nœud document comme contexte.
+  let c0 = ident"c0"
+  c.item = c0
+  var champs = nnkRecList.newTree()
+  var calculs = newStmtList()
+  var procsGlobales: seq[NimNode]
+  for k, v in s.lets:
+    try:
+      let t = c.traduire(analyserXPath(v.valeur))
+      let champ = ident("v" & $k & "_" & v.nom.multiReplace(("-", "_"), (".", "_")))
+      champs.add newIdentDefs(champ, nimType(t.typ))
+      # une petite proc par variable plutôt qu'une énorme fonction de validation
+      let nomCalcul = ident($nom & "Globale" & $k)
+      let (code, typ) = (t.code, nimType(t.typ))
+      procsGlobales.add quote do:
+        proc `nomCalcul`(`d`: Doc, `noms`: Interner, `g`: `tGlob`): `typ` {.raises: [].} =
+          let `c0` = docItem()
+          `code`
+      calculs.add quote do:
+        `g`.`champ` = `nomCalcul`(`d`, `noms`, `g`)
+      c.vars.add Var(nom: v.nom, code: newDotExpr(g, champ), typ: t.typ)
+    except NonSupporte as e:
+      # les assertions qui l'utilisent échoueront avec « variable inconnue »
+      if defined(detailNonTraduites): warning("$" & v.nom & " : " & e.msg)
+  result.add nnkTypeSection.newTree(nnkTypeDef.newTree(tGlob, newEmptyNode(),
+    nnkObjectTy.newTree(newEmptyNode(), newEmptyNode(), champs)))
+  for p in procsGlobales: result.add p
+
+  # 2) Une proc par règle : variables locales puis assertions. Les règles à
+  #    plus de `TailleMorceau` assertions sont découpées en plusieurs procs :
+  #    gcc ralentit beaucoup sur les très grosses fonctions.
+  const TailleMorceau = 40
+  let nomInfos = ident($nom & "Infos")
+  var infos: seq[InfoAssertion]          # id, flag, message : indexés par k
+  var branches = newSeq[NimNode](s.nbMotifs + 1)    # une chaîne if/elif par motif
+  for ri, r in s.regles:
+    nbAssertions += r.asserts.len
+    let nomProc = ident($nom & "Regle" & $ri)
+    let (cr, cs) = (ident"c", ident"cs")
+    c.item = cr
+    c.itemSeq = cs
+    var condMotif: NimNode
+    try:
+      condMotif = c.motif(n, analyserXPath(r.context))
+    except NonSupporte as e:
+      for a in r.asserts: nonTraduites.add (a.id, "contexte « " & r.context & " » : " & e.msg)
+      continue
+    let nbVars = c.vars.len
+    var entete = newStmtList(quote do:
+      let `cr` = itemDe(`n`)
+      let `cs` = @[`cr`])
+    # paramètres communs à la règle et à ses morceaux
+    var params = @[newEmptyNode(),
+      newIdentDefs(d, ident"Doc"), newIdentDefs(noms, ident"Interner"),
+      newIdentDefs(g, tGlob), newIdentDefs(n, ident"Idx"),
+      newIdentDefs(erreurs, nnkVarTy.newTree(nnkBracketExpr.newTree(ident"seq", ident"Erreur"))),
+      newIdentDefs(cr, ident"Item"),
+      newIdentDefs(cs, nnkBracketExpr.newTree(ident"seq", ident"Item"))]
+    var args = @[d, noms, g, n, erreurs, cr, cs]
+    for v in r.lets:
+      try:
+        let t = c.traduire(analyserXPath(v.valeur))
+        let local = ident("l_" & v.nom.multiReplace(("-", "_"), (".", "_")))
+        let code = t.code
+        entete.add quote do:
+          let `local` = `code`
+        c.vars.add Var(nom: v.nom, code: local, typ: t.typ)
+        params.add newIdentDefs(local, nimType(t.typ))
+        args.add local
+      except NonSupporte as e:
+        if defined(detailNonTraduites): warning("$" & v.nom & " : " & e.msg)
+    var tests: seq[NimNode]
+    for a in r.asserts:
+      try:
+        var cond = c.versBoolPublic(c.traduire(analyserXPath(a.test)))
+        if a.genre == gAssert: cond = prefix(newPar(cond), "not")
+        let k = infos.len
+        infos.add InfoAssertion(id: a.id, flag: a.flag, message: a.message)
+        tests.add quote do:
+          if `cond`: signaler(`erreurs`, `nomInfos`[`k`], `d`, `noms`, `n`)
+      except NonSupporte as e:
+        nonTraduites.add (a.id, e.msg)
+    c.vars.setLen nbVars
+    var corps = newStmtList(entete)
+    if tests.len <= TailleMorceau:
+      for t in tests: corps.add t
+    else:
+      var m = 0
+      while m * TailleMorceau < tests.len:
+        let nomMorceau = ident($nom & "Regle" & $ri & "_" & $m)
+        var corpsMorceau = newStmtList()
+        for t in tests[m * TailleMorceau ..< min(tests.len, (m + 1) * TailleMorceau)]:
+          corpsMorceau.add t
+        result.add newProc(nomMorceau, params, corpsMorceau,
+                           pragmas = nnkPragma.newTree(nnkExprColonExpr.newTree(
+                             ident"raises", nnkBracket.newTree())))
+        corps.add newCall(nomMorceau, args)
+        inc m
+    result.add newProc(nomProc, params[0 .. 5], corps,
+                       pragmas = nnkPragma.newTree(nnkExprColonExpr.newTree(
+                         ident"raises", nnkBracket.newTree())))
+    # premier motif qui correspond, dans l'ordre des règles du pattern
+    let appel = newCall(nomProc, d, noms, g, n, erreurs)
+    let nomMotif = ident($nom & "Motif" & $ri)
+    result.add quote do:
+      proc `nomMotif`(`d`: Doc, `noms`: Interner, `g`: `tGlob`, `n`: Idx): bool {.raises: [].} =
+        `condMotif`
+    if branches[r.motif].isNil: branches[r.motif] = nnkIfStmt.newTree()
+    branches[r.motif].add nnkElifBranch.newTree(newCall(nomMotif, d, noms, g, n), appel)
+  c.itemSeq = nil
+
+  # 3) La validation : variables globales, puis une passe sur les éléments.
+  var parElement = newStmtList()
+  for b in branches:
+    if not b.isNil: parElement.add b
+  if parElement.len == 0: parElement.add nnkDiscardStmt.newTree(newEmptyNode())
+  let nomValider = ident($nom & "Valider")
+  result.add quote do:
+    proc `nomValider`*(`d`: Doc, `noms`: Interner): seq[Erreur] {.raises: [].} =
+      var `g`: `tGlob`
+      let `c0` = docItem()
+      `calculs`
+      var `erreurs`: seq[Erreur]
+      for `n` in 0'i32 ..< `d`.noeuds.len.int32:
+        `parElement`
+      `erreurs`
+
+  # 4) Les constantes, maintenant que la liste des noms est complète.
+  let (nomNoms, nomUris, nomInterner, nomNT, nomNb) = (ident($nom & "Noms"),
+    ident($nom & "Uris"), ident($nom & "Interner"), ident($nom & "NonTraduites"),
+    ident($nom & "NbAssertions"))
+  let (litNoms, litUris, litNT) = (newLit(c.noms), newLit(c.uris), newLit(nonTraduites))
+  # tableau (et non seq) : stocké tel quel dans le binaire, rien à construire
+  let nbInfos = max(1, infos.len)
+  if infos.len == 0: infos.add InfoAssertion()
+  var litInfos = nnkBracket.newTree()
+  for info in infos: litInfos.add newLit(info)
+  result.insert 0, quote do:
+    const `nomInfos`: array[`nbInfos`, InfoAssertion] = `litInfos`
+    const `nomNoms`* = `litNoms`
+    const `nomUris`* = `litUris`
+    const `nomNT`*: seq[(string, string)] = `litNT`
+    const `nomNb`* = `nbAssertions`
+    proc `nomInterner`*(): Interner {.raises: [].} = initInterner(`nomNoms`, `nomUris`)
+
+  hint($nom & " : " & $(nbAssertions - nonTraduites.len) & "/" & $nbAssertions &
+       " assertions traduites")
+  if defined(detailNonTraduites):
+    for (id, raison) in nonTraduites: warning(id & " : " & raison)
+  if defined(voirGenere):
+    echo result.repr

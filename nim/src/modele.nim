@@ -16,8 +16,14 @@ type
     genre*: Genre
     id*, flag*, test*, message*: string
 
+  Variable* = object
+    ## <let name="…" value="…"/>
+    nom*, valeur*: string
+
   Regle* = object
     context*: string
+    motif*: int                ## indice du <pattern> qui contient la règle
+    lets*: seq[Variable]       ## variables locales à la règle
     asserts*: seq[Assertion]
 
   Liaison* = object
@@ -25,6 +31,8 @@ type
 
   Schematron* = object
     ns*: seq[Liaison]          ## les <ns prefix="cbc" uri="…"/>
+    lets*: seq[Variable]       ## variables globales (schéma et patterns)
+    nbMotifs*: int
     regles*: seq[Regle]
 
 func nomLocal(nom: string): string =
@@ -32,8 +40,13 @@ func nomLocal(nom: string): string =
   let i = nom.rfind(':')
   if i < 0: nom else: nom[i + 1 .. ^1]
 
+func poserAttribut(vs: var seq[Variable], k, v: string) =
+  if vs.len > 0:
+    if k == "name": vs[^1].nom = v
+    elif k == "value": vs[^1].valeur = v
+
 proc lireSchematron*(xml, nomFichier: string): Schematron {.raises: [ValueError].} =
-  ## Lecture en flux : on ne garde que <rule>, <assert> et <report>.
+  ## Lecture en flux de <ns>, <let>, <pattern>, <rule>, <assert> et <report>.
   ## Un XML mal formé lève `ValueError` ; à la compilation, cela devient une
   ## erreur de compilation qui cite le fichier, ce qu'on veut.
   var p: XmlParser
@@ -43,8 +56,9 @@ proc lireSchematron*(xml, nomFichier: string): Schematron {.raises: [ValueError]
     raise newException(ValueError, nomFichier & " : " & e.msg)
   var cur: Assertion
   var dansAssertion = false
-  var elemCourant = ""      # élément dont on lit les attributs
-  var profondeur = 0          # sous-éléments (<value-of>, <name>…) dans le message
+  var dansRegle = false
+  var elemCourant = ""         # élément dont on lit les attributs
+  var profondeur = 0           # sous-éléments (<value-of>, <name>…) dans le message
   while true:
     try:
       p.next()
@@ -56,29 +70,50 @@ proc lireSchematron*(xml, nomFichier: string): Schematron {.raises: [ValueError]
       elemCourant = nom
       if dansAssertion:
         inc profondeur
-      elif nom == "rule":
-        result.regles.add Regle()
-      elif nom == "ns":
-        result.ns.add Liaison()
-      elif nom in ["assert", "report"] and result.regles.len > 0:
-        cur = Assertion(genre: (if nom == "assert": gAssert else: gReport))
-        dansAssertion = true
-        profondeur = 0
-    of xmlAttribute:
-      if dansAssertion and profondeur == 0:
-        case p.attrKey
-        of "id": cur.id = p.attrValue
-        of "flag": cur.flag = p.attrValue
-        of "test": cur.test = p.attrValue
+      else:
+        case nom
+        of "pattern": inc result.nbMotifs
+        of "rule":
+          result.regles.add Regle(motif: max(0, result.nbMotifs - 1))
+          dansRegle = true
+        of "ns": result.ns.add Liaison()
+        of "let":
+          if dansRegle and result.regles.len > 0: result.regles[^1].lets.add Variable()
+          else: result.lets.add Variable()
+        of "assert", "report":
+          if result.regles.len > 0:
+            cur = Assertion(genre: (if nom == "assert": gAssert else: gReport))
+            dansAssertion = true
+            profondeur = 0
         else: discard
-      elif not dansAssertion and elemCourant == "ns" and result.ns.len > 0:
-        if p.attrKey == "prefix": result.ns[^1].prefixe = p.attrValue
-        elif p.attrKey == "uri": result.ns[^1].uri = p.attrValue
-      elif not dansAssertion and result.regles.len > 0 and p.attrKey == "context":
-        result.regles[^1].context = p.attrValue
+    of xmlAttribute:
+      let (k, v) = (p.attrKey, p.attrValue)
+      if dansAssertion:
+        if profondeur == 0:
+          case k
+          of "id": cur.id = v
+          of "flag": cur.flag = v
+          of "test": cur.test = v
+          else: discard
+      else:
+        case elemCourant
+        of "ns":
+          if result.ns.len > 0:
+            if k == "prefix": result.ns[^1].prefixe = v
+            elif k == "uri": result.ns[^1].uri = v
+        of "let":
+          # pas de pointeur ici : la VM de compilation les gère mal
+          if dansRegle and result.regles.len > 0:
+            result.regles[^1].lets.poserAttribut(k, v)
+          else:
+            result.lets.poserAttribut(k, v)
+        of "rule":
+          if k == "context" and result.regles.len > 0: result.regles[^1].context = v
+        else: discard
     of xmlCharData, xmlWhitespace, xmlCData:
       if dansAssertion: cur.message.add p.charData
     of xmlElementEnd:
+      let nom = nomLocal(p.elementName)
       if dansAssertion:
         if profondeur > 0:
           dec profondeur
@@ -86,6 +121,8 @@ proc lireSchematron*(xml, nomFichier: string): Schematron {.raises: [ValueError]
           cur.message = cur.message.splitWhitespace.join(" ")
           result.regles[^1].asserts.add cur
           dansAssertion = false
+      elif nom == "rule":
+        dansRegle = false
     of xmlError:
       raise newException(ValueError, p.errorMsg)
     of xmlEof:
