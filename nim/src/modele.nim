@@ -17,8 +17,9 @@ type
     id*, flag*, test*, message*: string
 
   Variable* = object
-    ## <let name="…" value="…"/>
+    ## <let name="…" value="…"/> (ou <xsl:variable> avec select ou texte)
     nom*, valeur*: string
+    texte*: string             ## contenu texte, si pas de select
 
   Regle* = object
     context*: string
@@ -148,6 +149,9 @@ proc lireSchematron*(xml, nomFichier: string): Schematron {.raises: [ValueError]
         else: discard
     of xmlCharData, xmlWhitespace, xmlCData:
       if dansAssertion: cur.message.add p.charData
+      elif dansFonction and elemCourant == "variable" and result.fonctions[^1].variables.len > 0:
+        # <xsl:variable name="x">texte</xsl:variable> : une chaîne littérale
+        result.fonctions[^1].variables[^1].texte.add p.charData
     of xmlElementEnd:
       let nom = nomLocal(p.elementName)
       if dansAssertion:

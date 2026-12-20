@@ -29,6 +29,13 @@ type
     ## constante, pour que chaque test généré ne contienne qu'un indice.
     id*, flag*, message*: string
 
+var erreurXPath* {.threadvar.}: bool
+  ## Levé quand XPath 2.0 lèverait une erreur dynamique (XPTY0004 : plusieurs
+  ## valeurs là où une seule est permise ; FORG0001 : conversion en nombre
+  ## impossible). Le code généré le lit après chaque test : dans un motif,
+  ## l'erreur vaut « ne correspond pas » ; dans une assertion, elle est
+  ## signalée (flag « erreur-dynamique »), comme Saxon qui s'arrêterait.
+
 func docItem*(): Item = Item(noeud: Aucun, attr: -1)
 func itemDe*(n: Idx): Item = Item(noeud: n, attr: -1)
 func estElement(it: Item): bool = it.noeud != Aucun and it.attr < 0
@@ -102,22 +109,38 @@ proc soiNom*(d: Doc, src: seq[Item], s: Sym): seq[Item] =
     if estElement(it) and d.noeuds[it.noeud].nom == s: result.add it
 
 proc descendantsOuSoi*(d: Doc, src: seq[Item]): seq[Item] =
-  ## Pour `//` : chaque nœud et tous ses descendants éléments.
+  ## Pour `//` : chaque nœud et tous ses descendants éléments. Les
+  ## descendants d'un élément sont contigus : ]n, fin[ (voir dom.nim).
   for it in src:
     result.add it
-    let debut = (if it.noeud == Aucun: 0'i32 else: it.noeud + 1)
     if it.attr >= 0: continue
-    # les descendants d'un élément sont contigus dans l'ordre du document
-    var k = debut
-    while k < d.noeuds.len.int32:
-      var p = d.noeuds[k].parent
-      var dedans = it.noeud == Aucun
-      while not dedans and p != Aucun:
-        if p == it.noeud: dedans = true
-        p = d.noeuds[p].parent
-      if not dedans: break
-      result.add itemDe(k)
-      inc k
+    let (debut, fin) = (if it.noeud == Aucun: (0'i32, d.noeuds.len.int32)
+                        else: (it.noeud + 1, d.noeuds[it.noeud].fin))
+    for k in debut ..< fin: result.add itemDe(k)
+  ordonner(result)
+
+proc tousNommes*(d: Doc, s: Sym): seq[Item] =
+  ## //nom depuis le document : la chaîne des éléments de ce nom.
+  let k = int(int32(s))
+  if k < 0 or k >= d.premierParNom.len: return
+  var x = d.premierParNom[k]
+  while x != Aucun:
+    result.add itemDe(x)
+    x = d.noeuds[x].suivantMemeNom
+
+proc descendantsNommes*(d: Doc, src: seq[Item], s: Sym): seq[Item] =
+  ## src//nom : les éléments de ce nom parmi les descendants (stricts) de
+  ## chaque nœud de src ; depuis le document, tous les éléments de ce nom.
+  let k = int(int32(s))
+  if k < 0 or k >= d.premierParNom.len: return
+  for it in src:
+    if it.attr >= 0: continue
+    if it.noeud == Aucun: return tousNommes(d, s)
+    let (debut, fin) = (it.noeud + 1, d.noeuds[it.noeud].fin)
+    var x = d.premierParNom[k]
+    while x != Aucun and x < fin:
+      if x >= debut: result.add itemDe(x)
+      x = d.noeuds[x].suivantMemeNom
   ordonner(result)
 
 proc ancetres*(d: Doc, src: seq[Item], s: Sym, avecSoi: bool, tous: bool): seq[Item] =
@@ -231,17 +254,59 @@ proc chaineDe*(d: Doc, it: Item): string =
     texteRecursif(d, it.noeud, r)
     r
 
+proc nonBlancRecursif(d: Doc, n: Idx): bool =
+  let t = d.noeuds[n].texte
+  for k in t.debut ..< t.fin:
+    if d.texte[k] notin {' ', '\t', '\n', '\r'}: return true
+  for e in d.enfants(n):
+    if nonBlancRecursif(d, e): return true
+
+proc nonBlanc*(d: Doc, it: Item): bool =
+  ## normalize-space(it) != '' sans construire la chaîne (ni la normaliser).
+  if it.attr >= 0:
+    if it.attr >= d.attrs.len: return false
+    let v = d.attrs[it.attr].valeur
+    for k in v.debut ..< v.fin:
+      if d.texte[k] notin {' ', '\t', '\n', '\r'}: return true
+    false
+  elif it.noeud == Aucun: d.noeuds.len > 0 and nonBlancRecursif(d, 0)
+  else: nonBlancRecursif(d, it.noeud)
+
+proc nonBlanc*(d: Doc, src: seq[Item]): bool =
+  if src.len > 1: erreurXPath = true          # normalize-space(plusieurs nœuds)
+  src.len > 0 and nonBlanc(d, src[0])
+
 proc premiereChaine*(d: Doc, src: seq[Item]): string =
+  ## Une valeur chaîne là où XPath n'en permet qu'une (argument de fonction…).
+  if src.len > 1: erreurXPath = true
   if src.len > 0: chaineDe(d, src[0]) else: ""
 
+proc decStrict*(s: string): Dec =
+  ## Conversion qui échoue « comme XPath » : invalide -> erreur dynamique.
+  result = parseDec(s)
+  if not result.ok: erreurXPath = true
+
 proc decDe*(d: Doc, src: seq[Item]): Dec =
-  ## xs:decimal(chemin) : le premier nœud converti ; séquence vide -> absent.
+  ## xs:decimal(chemin) : séquence vide -> absent ; plusieurs nœuds ou texte
+  ## non numérique -> erreur dynamique.
+  if src.len > 1: erreurXPath = true
+  if src.len > 0: decStrict(chaineDe(d, src[0])) else: Absent
+
+proc nombreDe*(d: Doc, src: seq[Item]): Dec =
+  ## number(chemin) : jamais d'erreur, NaN (absent) si invalide.
   if src.len > 0: parseDec(chaineDe(d, src[0])) else: Absent
 
 proc decimauxDe*(d: Doc, src: seq[Item]): seq[Dec] =
-  for it in src: result.add parseDec(chaineDe(d, it))
+  for it in src: result.add decStrict(chaineDe(d, it))
+
+proc lire*[T](v: T, enErreur: bool): T =
+  ## Lecture d'une variable globale : son erreur éventuelle se propage ici,
+  ## là où Saxon (évaluation paresseuse) la rencontrerait.
+  if enErreur: erreurXPath = true
+  v
 
 func versChaine*(x: Dec): string = (if x.ok: $x else: "")
+func chaineNombre*(x: Dec): string = (if x.ok: $x else: "NaN")   ## string(number(…))
 func versChaine*(b: bool): string = (if b: "true" else: "false")
 func versBool*(x: Dec): bool = x.ok and not x.estNul
 
@@ -285,8 +350,9 @@ proc comparer*(d: Doc, a: seq[Item], b: string, op: OpCmp): bool =
     if comparer(chaineDe(d, it), b, op): return true
 
 proc comparer*(d: Doc, a: seq[Item], b: Dec, op: OpCmp): bool =
+  ## Nœud comparé à un nombre : XPath convertit le texte (erreur si invalide).
   for it in a:
-    if comparer(parseDec(chaineDe(d, it)), b, op): return true
+    if comparer(decStrict(chaineDe(d, it)), b, op): return true
 
 proc comparer*(d: Doc, a, b: seq[Item], op: OpCmp): bool =
   for x in a:
@@ -303,6 +369,8 @@ proc comparer*(d: Doc, a: seq[Item], b: bool, op: OpCmp): bool =
       if comparer(true, b, op): return true
     elif v in ["false", "0"]:
       if comparer(false, b, op): return true
+    else:
+      erreurXPath = true            # « … cannot be cast to a boolean »
 
 func comparer*(a: seq[Dec], b: Dec, op: OpCmp): bool =
   for x in a:
@@ -340,7 +408,10 @@ func distinctes*(xs: seq[string]): seq[string] =
 
 func joindre*(xs: seq[string], sep: string): string = xs.join(sep)
 func compte*(src: seq[string]): Dec = decimalDe(src.len)
-func premiere*(xs: seq[string]): string = (if xs.len > 0: xs[0] else: "")
+proc premiere*(xs: seq[string]): string =
+  ## Une chaîne là où XPath n'en permet qu'une : plusieurs -> erreur dynamique.
+  if xs.len > 1: erreurXPath = true
+  if xs.len > 0: xs[0] else: "" 
 
 func extremum*(xs: seq[Dec], plusGrand: bool): Dec =
   ## min() / max() ; séquence vide -> absent.
@@ -383,8 +454,17 @@ func sansBlancs*(s: string): string = s.strip     ## pour xs:date()
 func contient*(s, motif: string): bool = motif.len == 0 or s.find(motif) >= 0
 func commencePar*(s, motif: string): bool = s.startsWith(motif)
 func finitPar*(s, motif: string): bool = s.endsWith(motif)
-func majuscules*(s: string): string = unicode.toUpper(s)
-func minuscules*(s: string): string = unicode.toLower(s)
+func ascii(s: string): bool =
+  for ch in s:
+    if ord(ch) >= 128: return false
+  true
+
+func majuscules*(s: string): string =
+  ## upper-case() ; chemin rapide pour l'ASCII (codes, devises…)
+  if ascii(s): s.toUpperAscii else: unicode.toUpper(s)
+
+func minuscules*(s: string): string =
+  if ascii(s): s.toLowerAscii else: unicode.toLower(s)
 
 func sousChaine*(s: string, debut: Dec, longueur = Absent): string =
   ## substring(s, debut, longueur) : positions XPath (1 = premier caractère),
@@ -426,6 +506,16 @@ func dateValide*(s: string): bool =
   if j > jours[m - 1]: return false
   t.len == 10 or t[10 .. ^1] == "Z" or (t.len == 16 and t[10] in {'+', '-'})
 
+proc datesDe*(xs: seq[string]): seq[string] =
+  ## xs:date(…) : la date reste une chaîne AAAA-MM-JJ (comparée lexicalement) ;
+  ## séquence vide -> vide ; date invalide -> erreur dynamique (FORG0001).
+  if xs.len > 1: erreurXPath = true
+  for x in xs:
+    let t = x.strip
+    if not dateValide(t): erreurXPath = true
+    result.add t
+    break
+
 proc nomQualifie*(d: Doc, noms: Interner, src: seq[Item]): string =
   ## name() : le nom tel qu'écrit dans le document.
   if src.len == 0: return ""
@@ -462,6 +552,52 @@ proc chemin*(d: Doc, noms: Interner, n: Idx): string =
     parts.add "/" & local & "[" & $rang & "]"
     x = nd.parent
   for k in countdown(parts.high, 0): result.add parts[k]
+
+func echapper(s: string, attribut: bool): string =
+  for ch in s:
+    case ch
+    of '&': result.add "&amp;"
+    of '<': result.add "&lt;"
+    of '>': result.add "&gt;"
+    of '"': (if attribut: result.add "&quot;" else: result.add ch)
+    else: result.add ch
+
+proc serialiser*(d: Doc, noms: Interner, n: Idx): string =
+  ## Le sous-arbre de n comme document XML autonome. Chaque élément redéclare
+  ## son préfixe d'origine (verbeux mais toujours correct) ; le texte direct
+  ## d'un élément est écrit avant ses enfants (pas de contenu mixte ici).
+  if n < 0 or n >= d.noeuds.len: return ""
+  proc ecrire(n: Idx, r: var string) =
+    let nd = d.noeuds[n]
+    let brut = noms.nom(nd.brut)
+    let uri = uriDe(noms.nom(nd.nom))
+    let k = brut.find(':')
+    r.add "<" & brut
+    if k >= 0: r.add " xmlns:" & brut[0 ..< k] & "=\"" & echapper(uri, true) & "\""
+    else: r.add " xmlns=\"" & echapper(uri, true) & "\""
+    for a in nd.attrsDebut ..< nd.attrsFin:
+      let nomA = noms.nom(d.attrs[a].nom)
+      let uriA = uriDe(nomA)
+      var local = nomA
+      let f = nomA.rfind('}')
+      if f >= 0: local = nomA[f + 1 .. ^1]
+      if uriA.len > 0:
+        r.add " xmlns:a" & $a & "=\"" & echapper(uriA, true) & "\" a" & $a & ":" & local
+      else:
+        r.add " " & local
+      r.add "=\"" & echapper(d.texteDe(d.attrs[a].valeur), true) & "\""
+    r.add ">"
+    r.add echapper(d.texteDe(nd.texte), false)
+    for e in d.enfants(n): ecrire(e, r)
+    r.add "</" & brut & ">"
+  ecrire(n, result)
+
+proc signalerDynamique*(erreurs: var seq[Erreur], info: InfoAssertion, d: Doc,
+                        noms: Interner, n: Idx) =
+  erreurs.add Erreur(id: info.id, flag: "erreur-dynamique",
+                     message: "erreur dynamique XPath en évaluant cette règle (Saxon " &
+                              "arrêterait la validation) : " & info.message,
+                     chemin: chemin(d, noms, n))
 
 proc signaler*(erreurs: var seq[Erreur], info: InfoAssertion, d: Doc,
                noms: Interner, n: Idx) =

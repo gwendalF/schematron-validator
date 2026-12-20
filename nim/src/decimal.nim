@@ -21,8 +21,10 @@ const
 func decimalDe*(m: int64, e = 0): Dec = Dec(m: m, e: int8(e), ok: true)
 
 func puissance10(n: int): int64 =
+  ## 10^n pour 0 <= n <= 18 (le plus grand qui tient sur 64 bits) ;
+  ## les appelants garantissent l'intervalle, on borne quand même.
   result = 1
-  for _ in 1 .. n: result *= 10
+  for _ in 1 .. clamp(n, 0, EchelleMax): result *= 10
 
 # --- arithmétique entière sans débordement ------------------------------
 
@@ -123,7 +125,8 @@ func `/`*(a, b: Dec): Dec =
   ## Division (opérateur XPath `div`) : au plus 18 décimales, tronquée.
   if not (a.ok and b.ok) or b.m == 0: return Absent
   # a/b = (a.m * 10^k / b.m) / 10^(a.e - b.e + k) ; on prend le plus grand k possible
-  for k in countdown(EchelleMax + b.e - a.e, 0):
+  # k <= 18 : 10^k doit tenir sur 64 bits
+  for k in countdown(min(EchelleMax, EchelleMax + b.e - a.e), 0):
     let e = a.e - b.e + k
     if e < 0 or e > EchelleMax: continue
     var num: int64

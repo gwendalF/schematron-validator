@@ -8,12 +8,14 @@
 ##                                de lecture sur n passes
 ##   schcat valider <jeu> <xml>   valide une facture avec le code généré
 ##   schcat nontraduites <jeu>    ce que le générateur n'a pas su traduire
+##   schcat jsonl <jeu> <xml>…    une ligne JSON par facture, même format que
+##                                `schval validate` (pour scripts/compare.py)
 ##
 ## Aucune exception ne s'échappe : le compilateur le vérifie avec
 ## `{.raises: [].}` sur `principal`.
 
-import std/[os, strutils, monotimes, times, algorithm]
-import ../jeux/tous
+import std/[os, strutils, monotimes, times, algorithm, json]
+import ../genere/tous
 
 let jeux = tousLesJeux()
 
@@ -121,7 +123,35 @@ proc commandeValider(args: seq[string]): int {.raises: [].} =
            "non vérifiée(s) (schcat nontraduites " & jeux[k].nom & ")")
   (if fatales > 0: 1 else: 0)
 
+proc commandeJsonl(args: seq[string]): int {.raises: [].} =
+  let k = (if args.len >= 2: trouverJeu(args[1]) else: -1)
+  if k < 0:
+    ecrire("usage : schcat jsonl <jeu> <fichier.xml>…")
+    return 2
+  for f in args[2 .. ^1]:
+    var ligne = %*{"file": f}
+    try:
+      var xml = readFile(f)
+      if xml.startsWith("\xEF\xBB\xBF"): xml = xml[3 .. ^1]
+      var noms = jeux[k].interner()
+      let c = chargerDoc(xml, noms)
+      if c.ok:
+        var es = newJArray()
+        for e in jeux[k].valider(c.doc, noms):
+          es.add %*{"id": e.id, "flag": e.flag, "location": e.chemin}
+        ligne["errors"] = es
+      else:
+        ligne["error"] = %c.erreur
+    except IOError as e:
+      ligne["error"] = %e.msg
+    except CatchableError as e:
+      ligne["error"] = %e.msg
+    ecrire($ligne)
+  0
+
 proc principal(args: seq[string]): int {.raises: [].} =
+  if args.len > 0 and args[0] == "jsonl":
+    return commandeJsonl(args)
   if args.len > 0 and args[0] == "doc":
     return commandeDoc(args)
   if args.len > 0 and args[0] == "valider":

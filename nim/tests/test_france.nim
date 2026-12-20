@@ -1,8 +1,8 @@
 ## Les jeux France comparés à Saxon-HE sur les factures officielles
 ## (tests/fixtures/france/saxon_refs.json, généré par scripts/gen_fr_refs.py).
 ## nim c -d:release -r tests/test_france.nim   (depuis nim/)
-import std/[unittest, json, os, re, strutils, algorithm, tables]
-import ../jeux/tous
+import std/[unittest, json, os, strutils, algorithm, tables]
+import ../genere/tous
 
 func cleSaxon(fichierSch: string): string =
   ## Même calcul que pkg_of() dans scripts/gen_fr_refs.py.

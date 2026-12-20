@@ -26,11 +26,14 @@ type
     typ*: Typ
     simple*: seq[NimNode]       ## si le chemin n'est fait que d'étapes enfant
     depart*: NimNode            ## nommées : leurs Sym, et l'Item de départ
+    nonBlanc*: NimNode          ## pour normalize-space(x) : « non vide ? » sans
+                                ## construire la chaîne (nil sinon)
 
   Var* = object
     nom*: string
     code*: NimNode
     typ*: Typ
+    litteral*: Expr             ## si la variable vaut une chaîne littérale
 
   Ctx* = object
     ns*: seq[Liaison]
@@ -60,6 +63,16 @@ type
     params*: seq[Typ]
     retour*: Typ
 
+func identNim*(s: string): string =
+  ## « custom:document-type-codes » -> « custom_document_type_codes » : un
+  ## identifiant Nim valide une fois le code écrit en texte (pas de « : »,
+  ## pas de « __ », pas de « _ » final).
+  for ch in s:
+    if ch in {'a'..'z', 'A'..'Z', '0'..'9'}: result.add ch
+    elif result.len > 0 and result[^1] != '_': result.add '_'
+  while result.len > 0 and result[^1] == '_': result.setLen(result.len - 1)
+  if result.len == 0: result = "x"
+
 func nonSupporte(msg: string): ref NonSupporte =
   newException(NonSupporte, msg)
 
@@ -85,12 +98,14 @@ proc constante*(c: var Ctx, valeur: NimNode, typ: NimNode = nil): NimNode =
   for (k, nom) in c.constantes:
     if k == cle: return nom
   let nom = ident(c.prefixeNoms & "Const" & $c.constantes.len)
+  # `let` global, initialisé une fois au chargement du module : une `const`
+  # contenant des seq serait reconstruite à chaque utilisation
   if typ.isNil:
     c.avant.add quote do:
-      const `nom` = `valeur`
+      let `nom` = `valeur`
   else:
     c.avant.add quote do:
-      const `nom`: `typ` = `valeur`
+      let `nom`: `typ` = `valeur`
   c.constantes.add (cle, nom)
   nom
 
@@ -123,6 +138,7 @@ proc idEspace(c: var Ctx, prefixe: string): NimNode =
 
 proc versBool(c: Ctx, t: Tr): NimNode =
   ## Valeur booléenne effective (EBV) de XPath.
+  if not t.nonBlanc.isNil: return t.nonBlanc      # not(normalize-space(x)) : sans copie
   if t.typ == yNoeuds and t.simple.len > 0:     # not(cac:X) : sans allocation
     return newCall(ident"existeChemin", c.d, t.depart, nnkBracket.newTree(t.simple))
   case t.typ
@@ -143,8 +159,8 @@ proc versDec(c: Ctx, t: Tr): NimNode =
   case t.typ
   of yDecimal: t.code
   of yNoeuds: newCall(ident"decDe", c.d, t.code)
-  of yChaine: newCall(ident"parseDec", t.code)
-  of yChaines: newCall(ident"parseDec", newCall(ident"premiere", t.code))
+  of yChaine: newCall(ident"decStrict", t.code)
+  of yChaines: newCall(ident"decStrict", newCall(ident"premiere", t.code))
   of yBool, yDecimaux: raise nonSupporte("conversion en nombre impossible")
 
 proc versChaines(c: Ctx, t: Tr): NimNode =
@@ -193,6 +209,7 @@ proc filtrer(c: var Ctx, src: NimNode, predicats: seq[Expr]): NimNode =
         for `x` in `source`:
           if `cond`: `r`.add `x`
         `r`
+    result = newPar(result)       # (block: …) : se relit correctement une fois écrit (repr)
 
 proc etape(c: var Ctx, src: NimNode, e: Etape): NimNode =
   let d = c.d
@@ -328,8 +345,22 @@ proc chemin(c: var Ctx, e: Expr): Tr =
     # …/text() en fin de chemin : les textes directs, comme des chaînes
     texte = true
     etapes.setLen(etapes.len - 1)
-  for et in etapes:
-    src = c.etape(src, et)
+  var k = 0
+  while k < etapes.len:
+    let et = etapes[k]
+    if et.axe == axDescendant and et.predicats.len == 0 and k + 1 < etapes.len and
+       etapes[k + 1].axe == axEnfant and etapes[k + 1].test == tNom:
+      # //nom : on suit la chaîne des éléments de ce nom (dom.nim) au lieu de
+      # lister tous les descendants puis de filtrer
+      let suivante = etapes[k + 1]
+      let s = c.symDuNom(suivante.prefixe, suivante.local, false)
+      src = (if e.absolu and k == 0: newCall(ident"tousNommes", c.d, s)
+             else: newCall(ident"descendantsNommes", c.d, src, s))
+      if suivante.predicats.len > 0: src = c.filtrer(src, suivante.predicats)
+      k += 2
+    else:
+      src = c.etape(src, et)
+      inc k
   if texte:
     return Tr(code: newCall(ident"textes", c.d, src), typ: yChaines)
   result = Tr(code: src, typ: yNoeuds)
@@ -349,6 +380,11 @@ proc comparaison(c: var Ctx, op: string, a0, b0: Tr): NimNode =
   ## Comparaison générale XPath : le couple de types choisit la surcharge
   ## de `comparer` dans rt.nim.
   var (a, b) = (a0, b0)
+  # normalize-space(x) != '' (forme très fréquente) : sans construire la chaîne
+  if op in ["=", "!="]:
+    for (n, l) in [(a, b), (b, a)]:
+      if not n.nonBlanc.isNil and l.code.kind == nnkStrLit and l.code.strVal.len == 0:
+        return (if op == "!=": n.nonBlanc else: prefix(newPar(n.nonBlanc), "not"))
   var k = OpsCmp.find(op)
   # on place le côté « le plus riche » à gauche, en inversant l'opérateur
   const rang = [yNoeuds: 0, yChaine: 3, yDecimal: 3, yBool: 3, yDecimaux: 1, yChaines: 2]
@@ -444,14 +480,15 @@ proc traduireFonction(c: var Ctx, f: FonctionXsl, argsTr: seq[Tr]): FonctionFait
     for k, p in f.params:
       let (connu, t) = typeDeAs(p.typ)
       let typ = (if connu: t else: argsTr[k].typ)
-      let id = ident("p_" & p.nom.multiReplace(("-", "_"), (".", "_")))
+      let id = ident("p_" & identNim(p.nom))
       result.params.add typ
       params.add newIdentDefs(id, nimType(typ))
       c.vars.add Var(nom: p.nom, code: id, typ: typ)
     var corps = newStmtList()
     for v in f.variables:
-      let t = c.traduire(analyserXPath(v.valeur))
-      let id = ident("v_" & v.nom.multiReplace(("-", "_"), (".", "_")))
+      let src = (if v.valeur.len == 0: "'" & v.texte.replace("'", "''") & "'" else: v.valeur)
+      let t = c.traduire(analyserXPath(src))
+      let id = ident("v_" & identNim(v.nom))
       let code = t.code
       corps.add quote do:
         let `id` = `code`
@@ -463,7 +500,7 @@ proc traduireFonction(c: var Ctx, f: FonctionXsl, argsTr: seq[Tr]): FonctionFait
     result.retour = t.typ
     corps.add t.code
     result.procNim = ident(c.prefixeNoms & "Fn" & $c.faites.len & "_" &
-      f.nom.multiReplace((":", "_"), ("-", "_"), (".", "_")))
+      identNim(f.nom))
     params[0] = nimType(result.retour)             # type de retour, connu maintenant
     c.avant.add newProc(result.procNim, params, corps, pragmas = nnkPragma.newTree(
       nnkExprColonExpr.newTree(ident"raises", nnkBracket.newTree())))
@@ -507,9 +544,20 @@ proc appel(c: var Ctx, e: Expr): Tr =
   case e.fonction
   of "normalize-space":
     e.nbArgs([0, 1])
-    Tr(code: newCall(ident"normaliserEspaces", contexteOuArg()), typ: yChaine)
+    var r = Tr(code: newCall(ident"normaliserEspaces", contexteOuArg()), typ: yChaine)
+    # « la valeur normalisée est-elle non vide ? » se calcule sans copie
+    if e.args.len == 0:
+      r.nonBlanc = newCall(ident"nonBlanc", d, c.itemCourant)
+    else:
+      let t = c.traduire(e.args[0])
+      if t.typ == yNoeuds: r.nonBlanc = newCall(ident"nonBlanc", d, t.code)
+    r
   of "string":
     e.nbArgs([0, 1])
+    # string(number(x)) : un nombre invalide s'écrit « NaN » (et non "")
+    if e.args.len == 1 and e.args[0].kind == eAppel and
+       e.args[0].fonction in ["number", "xs:double", "xs:float"]:
+      return Tr(code: newCall(ident"chaineNombre", c.versDec(c.traduire(e.args[0]))), typ: yChaine)
     Tr(code: contexteOuArg(), typ: yChaine)
   of "string-length":
     e.nbArgs([0, 1])
@@ -535,7 +583,7 @@ proc appel(c: var Ctx, e: Expr): Tr =
           var `r`: seq[Dec]
           for `x` in `code`: `r`.add parseDec(`x`)
           `r`
-      Tr(code: newCall(ident"somme", nombres), typ: yDecimal)
+      Tr(code: newCall(ident"somme", newPar(nombres)), typ: yDecimal)
     else: raise nonSupporte("sum() d'une valeur simple")
   of "xs:decimal", "decimal":
     e.nbArgs([1])
@@ -582,7 +630,11 @@ proc appel(c: var Ctx, e: Expr): Tr =
     Tr(code: r, typ: yChaine)
   of "matches":
     e.nbArgs([2])
-    let motif = e.args[1]
+    var motif = e.args[1]
+    if motif.kind == eVariable:
+      # $XR-TELEPHONE-REGEX : une variable globale qui vaut une chaîne littérale
+      for v in c.vars:
+        if v.nom == motif.texte and v.litteral != nil: motif = v.litteral
     if motif.kind != eChaine: raise nonSupporte("matches() : motif non littéral")
     # l'expression régulière est analysée ICI, à la compilation
     let re = try: compilerRegex(motif.texte)
@@ -621,8 +673,18 @@ proc appel(c: var Ctx, e: Expr): Tr =
     Tr(code: newCall(ident"absolu", c.versDec(c.traduire(e.args[0]))), typ: yDecimal)
   of "number", "xs:double", "xs:float", "xs:integer":
     e.nbArgs([0, 1])
-    var x = (if e.args.len == 0: newCall(ident"parseDec", newCall(ident"chaineDe", d, c.itemCourant))
-             else: c.versDec(c.traduire(e.args[0])))
+    var x: NimNode
+    if e.args.len == 0:
+      x = newCall(ident"parseDec", newCall(ident"chaineDe", d, c.itemCourant))
+    elif e.fonction == "number":
+      # number() ne lève jamais : NaN (absent) pour une valeur invalide
+      let t = c.traduire(e.args[0])
+      x = (case t.typ
+           of yNoeuds: newCall(ident"nombreDe", d, t.code)
+           of yChaine: newCall(ident"parseDec", t.code)
+           else: c.versDec(t))
+    else:
+      x = c.versDec(c.traduire(e.args[0]))
     if e.fonction == "xs:integer": x = newCall(ident"tronque", x)
     Tr(code: x, typ: yDecimal)
   of "substring":
@@ -640,9 +702,10 @@ proc appel(c: var Ctx, e: Expr): Tr =
     e.nbArgs([1])
     Tr(code: chaineArg(0), typ: yChaine)
   of "xs:date":
-    # approximation : la date reste une chaîne AAAA-MM-JJ, comparée lexicalement
+    # la date reste une chaîne AAAA-MM-JJ, comparée lexicalement ; vide si
+    # l'argument est vide (comme XPath), erreur dynamique si elle est invalide
     e.nbArgs([1])
-    Tr(code: newCall(ident"sansBlancs", chaineArg(0)), typ: yChaine)
+    Tr(code: newCall(ident"datesDe", c.versChaines(c.traduire(e.args[0]))), typ: yChaines)
   of "min", "max":
     e.nbArgs([1])
     let t = c.traduire(e.args[0])
@@ -676,7 +739,7 @@ proc quantifiee(c: var Ctx, e: Expr): Tr =
   for (nom, src) in e.liaisons:
     let t = c.traduire(src)
     var b = Boucle(x: genSym(nskForVar, "x"),
-                   v: genSym(nskLet, nom.multiReplace(("-", "_"), (".", "_"))))
+                   v: genSym(nskLet, identNim(nom)))
     b.valeur = b.x
     var typVar: Typ
     case t.typ
@@ -720,7 +783,7 @@ proc quantifiee(c: var Ctx, e: Expr): Tr =
       block `fin`:
         `corps`
       `ok`
-  Tr(code: code, typ: yBool)
+  Tr(code: newPar(code), typ: yBool)
 
 proc conversion(c: var Ctx, e: Expr): Tr =
   ## castable as / cast as : seuls quelques types atomiques.
@@ -794,13 +857,22 @@ proc traduire*(c: var Ctx, e: Expr): Tr =
           var `r`: seq[`typElt`]
           for `x` in `src`: `r`.add `v`
           union(`r`, @[])
+    elif t.typ == yDecimal:
+      # xs:decimal(()) est une séquence vide : rien à ajouter (et non « absent »)
+      code = quote do:
+        block:
+          var `r`: seq[`typElt`]
+          for `x` in `src`:
+            let valeur = `v`
+            if valeur.ok: `r`.add valeur
+          `r`
     else:
       code = quote do:
         block:
           var `r`: seq[`typElt`]
           for `x` in `src`: `r`.add `v`
           `r`
-    Tr(code: code, typ: typRes)
+    Tr(code: newPar(code), typ: typRes)
   of eSequence:
     if e.elements.len == 0:
       return Tr(code: newCall(nnkBracketExpr.newTree(ident"newSeq", ident"Item")), typ: yNoeuds)
@@ -936,4 +1008,26 @@ proc motif*(c: var Ctx, n: NimNode, e: Expr): NimNode =
         let `p` = `d`.noeuds[`x`].parent
         `ok` = `p` != Aucun and `sousMotif`
   corps.add ok
-  newBlockStmt(corps)
+  newPar(newBlockStmt(corps))     # parenthèses : voir filtrer()
+
+proc clesMotif*(c: var Ctx, e: Expr): (bool, seq[int32]) =
+  ## Les Sym que peut avoir un élément qui correspond au motif e (dernière
+  ## étape nommée), pour répartir les règles avec un `case`. (true, _) : le
+  ## motif peut correspondre à n'importe quel élément.
+  case e.kind
+  of eBinaire:
+    if e.op != "|": return (true, @[])
+    let (tg, g) = c.clesMotif(e.gauche)
+    let (td, dr) = c.clesMotif(e.droite)
+    if tg or td: return (true, @[])
+    (false, g & dr)
+  of eFiltre:
+    c.clesMotif(e.base)
+  of eChemin:
+    if e.etapes.len == 0: return (true, @[])
+    let et = e.etapes[^1]
+    if et.axe != axEnfant or et.test != tNom: return (true, @[])
+    let s = c.symDuNom(et.prefixe, et.local, false)      # Sym(k)
+    (false, @[s[1].intVal.int32])
+  else:
+    (true, @[])
